@@ -50,11 +50,13 @@ from .gauge import (
     sim3_residual,
     trajectory_span,
 )
-from .parser import (
-    DatasetError,
-    ParseReport,
+from .align import (
     align_scal3r_to_colmap,
     align_to_reference,
+)
+from .errors import DatasetError
+from .parser import (
+    ParseReport,
     parse_colmap,
     parse_dataset,
     parse_feedforward,
