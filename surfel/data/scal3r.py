@@ -1,5 +1,13 @@
 """Scal3R reader: ``intri.yml`` / ``extri.yml`` / ``depths/*.exr`` -> :class:`Scene`.
 
+**Legacy direct path.** The maintained way to consume a Scal3R run is
+:func:`surfel.data.feedforward.export_scal3r`, which converts it into a
+``surfel-feedforward/1`` bundle that :func:`surfel.data.parser.parse_feedforward`
+reads; that path records the resize+crop geometry and honours the resolution
+policy. This module is kept for callers that want the raw poses/K/depth without
+going through a bundle (e.g. ``experiments/`` scripts), and it deliberately
+shares the bundle path's YAML parser rather than keeping a second one.
+
 Scal3R writes an EasyVolcap-style pair of OpenCV YAML files plus one float EXR
 per frame. The conventions, verified against the run directories in this
 workspace:
@@ -46,6 +54,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .depth import read_depth
+from .feedforward import read_opencv_yaml
 from .resolution import probe_image_size
 from .scene import Camera, Scene
 
@@ -72,31 +81,34 @@ class Scal3RData:
 
 
 def _read_opencv_yaml(path: Path) -> Dict[str, object]:
-    """Flatten an EasyVolcap OpenCV YAML into ``{key: {name: value}}``."""
-    import cv2
+    """Flatten an EasyVolcap OpenCV YAML into ``{key: {name: value}}``.
 
-    fs = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
-    if not fs.isOpened():
-        raise Scal3RError(f"cannot open {path}")
+    Thin adapter over :func:`surfel.data.feedforward.read_opencv_yaml`, the one
+    YAML parser the project keeps for this format (it was written precisely to
+    avoid a second grammar implementation). The flat ``K_<name>`` keys are
+    regrouped into the per-key dicts this reader's callers expect; ``H_``/``W_``
+    come back as strings from the flat parser and are coerced here, matching the
+    float the old ``cv2.FileStorage`` path returned.
+    """
     try:
-        names_node = fs.getNode("names")
-        if names_node.empty():
-            raise Scal3RError(f"{path} has no 'names' node")
-        names = [names_node.at(i).string() for i in range(names_node.size())]
+        flat = read_opencv_yaml(path)
+    except OSError as exc:
+        raise Scal3RError(f"cannot open {path}") from exc
+    names = flat.get("__list__")
+    if not names:
+        raise Scal3RError(f"{path} has no 'names' node")
 
-        out: Dict[str, object] = {"names": names}
-        for name in names:
-            for key in ("K", "H", "W", "R", "Rot", "T", "D"):
-                node = fs.getNode(f"{key}_{name}")
-                if node.empty():
-                    continue
-                if key in ("H", "W"):
-                    out.setdefault(key, {})[name] = float(node.real())
-                else:
-                    out.setdefault(key, {})[name] = np.asarray(node.mat())
-        return out
-    finally:
-        fs.release()
+    out: Dict[str, object] = {"names": [str(n) for n in names]}
+    for name in names:
+        for key in ("K", "H", "W", "R", "Rot", "T", "D"):
+            value = flat.get(f"{key}_{name}")
+            if value is None:
+                continue
+            if key in ("H", "W"):
+                out.setdefault(key, {})[name] = float(value)
+            else:
+                out.setdefault(key, {})[name] = np.asarray(value, dtype=np.float64)
+    return out
 
 
 def _qvec_to_rotvec_pose(Rot: np.ndarray, T: np.ndarray) -> np.ndarray:

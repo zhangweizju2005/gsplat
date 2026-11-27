@@ -272,6 +272,36 @@ def test_export_scal3r_missing_images_raises(tmp_path: Path, fake_scal3r: Path):
         export_scal3r(fake_scal3r, tmp_path / "bundle", image_dir=empty)
 
 
+def test_read_scal3r_agrees_with_the_bundle_path(tmp_path: Path, fake_scal3r: Path):
+    """The legacy direct reader and the bundle adapter must parse identically.
+
+    ``scal3r.read_scal3r`` delegates to the bundle path's YAML parser; this pins
+    that delegation: same K, same poses, same frame names, same depth grid --
+    so the two Scal3R consumers can never drift apart the way two independent
+    parsers would.
+    """
+    from surfel.data.scal3r import read_scal3r
+
+    imgs = tmp_path / "imgs"
+    data = read_scal3r(fake_scal3r, image_dir=str(imgs), depth_suffix=".npy")
+
+    manifest = export_scal3r(
+        fake_scal3r, tmp_path / "bundle", image_dir=str(imgs), depth_suffix=".npy"
+    )
+    b = read_bundle(manifest.parent)
+
+    assert data.names == list(b.names)
+    assert np.allclose(data.Ks, b.Ks)
+    assert np.allclose(data.cam_to_worlds, b.cam_to_world)
+    # read_scal3r reports (H, W); the bundle reports (W, H).
+    assert data.depth_hw == (b.depth_grid[1], b.depth_grid[0])
+    # The bundle re-writes depths into its own tree, so paths differ by design;
+    # the contents must not.
+    n_with_depth = sum(1 for p in data.depth_paths if p is not None)
+    assert n_with_depth == sum(1 for p in b.depth_paths if p is not None)
+    assert np.allclose(np.load(data.depth_paths[0]), b.load_depth(0))
+
+
 # --------------------------------------------------------------------------
 # VGGT: deliberately unsupported
 # --------------------------------------------------------------------------
