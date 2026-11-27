@@ -701,7 +701,7 @@ def test_cover_resample_keeps_the_focal_ratio_isotropic(tmp_path: Path):
     The assertion is on the ratio rather than on absolute values, because that is
     the invariant that a lens guarantees and the quantity that was wrong.
     """
-    from surfel.data.parser import _scale_K_to_grid
+    from surfel.data.resolution import scale_K_to_grid
 
     # 518x322 depth derived from 1297x840 by uniform cover-resize + centre crop.
     K_depth = np.array(
@@ -709,7 +709,7 @@ def test_cover_resample_keeps_the_focal_ratio_isotropic(tmp_path: Path):
     )
     notes: list = []
 
-    isotropic = _scale_K_to_grid(
+    isotropic = scale_K_to_grid(
         K_depth,
         (518, 322),
         (1297, 840),
@@ -725,7 +725,7 @@ def test_cover_resample_keeps_the_focal_ratio_isotropic(tmp_path: Path):
 
     # The per-axis path (what a real anisotropic resample needs) does stretch it,
     # which is why the two cases have to be distinguishable in the manifest.
-    per_axis = _scale_K_to_grid(
+    per_axis = scale_K_to_grid(
         K_depth, (518, 322), (1297, 840), notes=notes, name="per-axis"
     )
     assert abs(per_axis[0, 0] / per_axis[1, 1] - 1.0) > 0.01
@@ -840,13 +840,13 @@ def test_cover_geometry_puts_the_principal_point_back_at_centre():
     grid has to add the 7 cropped rows before scaling; a plain rescale leaves
     the point 11 px high, which is a silent vertical shift of the whole image.
     """
-    from surfel.data.parser import _scale_K_to_grid
+    from surfel.data.resolution import scale_K_to_grid
 
     K_depth = np.array(
         [[378.4939, 0.0, 259.0], [0.0, 377.0016, 161.0], [0.0, 0.0, 1.0]]
     )
     notes: list = []
-    out = _scale_K_to_grid(
+    out = scale_K_to_grid(
         K_depth,
         (518, 322),
         (1297, 840),
