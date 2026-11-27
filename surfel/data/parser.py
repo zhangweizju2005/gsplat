@@ -189,12 +189,10 @@ def _build_cameras(
                     # to infer; otherwise the exporter must have told us, and
                     # assuming "same as the render camera" is the mistake this
                     # field exists to prevent.
-                    if cam.depth_hw == (colmap_cam.height, colmap_cam.width):
+                    dgrid = cam.depth_grid  # (W, H), the package-wide order
+                    if dgrid == (colmap_cam.width, colmap_cam.height):
                         cam.depth_K = colmap_cam.K.copy()
-                    elif (
-                        cam.depth_hw
-                        == (resolved.height, resolved.width)
-                    ):
+                    elif dgrid == (resolved.width, resolved.height):
                         cam.depth_K = K.copy()
                     else:
                         # Derive from the model intrinsics by the resolution
@@ -202,8 +200,8 @@ def _build_cameras(
                         # by resizing the same pinhole image (the common
                         # feed-forward export), and it is *checked* rather than
                         # assumed at load time by ``depth_grid_differs``.
-                        sy = cam.depth_hw[0] / float(colmap_cam.height)
-                        sx = cam.depth_hw[1] / float(colmap_cam.width)
+                        sx = dgrid[0] / float(colmap_cam.width)
+                        sy = dgrid[1] / float(colmap_cam.height)
                         cam.depth_K = colmap_cam.K.copy()
                         cam.depth_K[0, :] *= sx
                         cam.depth_K[1, :] *= sy
@@ -786,7 +784,7 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
 
     * **K belongs to the depth grid.** The bundle states ``depth_grid``
       separately from ``image_grid``; each :class:`Camera` therefore carries
-      ``depth_K``/``depth_hw`` so DGI unprojects with the right intrinsics and
+      ``depth_K``/``depth_grid`` so DGI unprojects with the right intrinsics and
       depth supervision knows the grids differ.
     * **Nothing assumes the two grids match.** Colour lookup during DGI goes
       through normalised coordinates.

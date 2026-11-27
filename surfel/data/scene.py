@@ -47,7 +47,11 @@ class Camera:
     #: "the depth shares the render grid", which is the common case for depth
     #: exported alongside the same images.
     depth_K: Optional[np.ndarray] = None
-    #: ``(height, width)`` of the depth grid.
+    #: ``(height, width)`` of the depth grid. **Legacy spelling**: everything
+    #: else in the package states grids ``(width, height)`` (bundle manifests'
+    #: ``depth_grid``, ``ParseReport.render_sizes``, ``Scene.image_sizes``), so
+    #: prefer the :attr:`depth_grid` view; this field keeps its historical order
+    #: because existing callers construct it positionally.
     depth_hw: Optional[Tuple[int, int]] = None
     #: Path to this frame's depth map, when depth supervision is enabled.
     depth_path: Optional[Path] = None
@@ -67,6 +71,17 @@ class Camera:
         return self.cam_to_world[:3, 3]
 
     @property
+    def depth_grid(self) -> Optional[Tuple[int, int]]:
+        """The depth grid as ``(width, height)`` -- the package-wide convention.
+
+        The canonical spelling of :attr:`depth_hw`, which is ``(height, width)``
+        for historical reasons.
+        """
+        if self.depth_hw is None:
+            return None
+        return (int(self.depth_hw[1]), int(self.depth_hw[0]))
+
+    @property
     def depth_grid_differs(self) -> bool:
         """Whether depth needs ray-remapping rather than a plain resize.
 
@@ -76,13 +91,13 @@ class Camera:
         if self.depth_K is None or self.depth_hw is None:
             return False
         return needs_ray_remap(
-            tuple(self.depth_hw), self.depth_K, (self.height, self.width), self.K
+            self.depth_grid, self.depth_K, (self.width, self.height), self.K
         )
 
     def summary(self) -> str:
         d = ""
         if self.depth_path is not None:
-            d = f" depth={self.depth_hw}"
+            d = f" depth={self.depth_grid}"
             if self.depth_grid_differs:
                 d += "(remap)"
             if self.depth_scale != 1.0:

@@ -262,32 +262,33 @@ def resize_depth_nearest(depth: np.ndarray, dst_hw: Tuple[int, int]) -> np.ndarr
 
 
 def needs_ray_remap(
-    depth_hw: Tuple[int, int],
-    depth_K: Optional[np.ndarray],
-    render_hw: Tuple[int, int],
-    render_K: np.ndarray,
+    from_grid: Tuple[int, int],
+    from_K: Optional[np.ndarray],
+    to_grid: Tuple[int, int],
+    to_K: np.ndarray,
     *,
     focal_tolerance: float = 0.01,
 ) -> bool:
-    """Whether the depth grid implies different intrinsics from the render grid.
+    """Whether ``from_grid``'s intrinsics imply a different geometry than ``to_grid``'s.
 
-    Pure resize is exact when the depth grid is the render grid scaled by a
-    constant. Comparing focal ratios per axis is what detects the case where it
-    is not -- e.g. a source that resized 1920x1080 to 518x280 (non-uniform:
-    sx=3.707, sy=3.857) and whose own estimated focal is used for the depth.
+    Both grids are ``(width, height)`` -- the package-wide convention. Pure
+    resize is exact when one grid is the other scaled by a constant. Comparing
+    focal ratios per axis is what detects the case where it is not -- e.g. a
+    source that resized 1920x1080 to 518x280 (non-uniform: sx=3.707, sy=3.857)
+    and whose own estimated focal is used for the depth.
     """
-    if depth_K is None:
+    if from_K is None:
         return False
-    dh, dw = depth_hw
-    rh, rw = render_hw
-    if (dh, dw) == (rh, rw):
+    fw, fh = int(from_grid[0]), int(from_grid[1])
+    tw, th = int(to_grid[0]), int(to_grid[1])
+    if (fw, fh) == (tw, th):
         return False
-    sx = rw / float(dw)
-    sy = rh / float(dh)
-    implied_fx = float(depth_K[0, 0]) * sx
-    implied_fy = float(depth_K[1, 1]) * sy
-    fx = float(render_K[0, 0])
-    fy = float(render_K[1, 1])
+    sx = tw / float(fw)
+    sy = th / float(fh)
+    implied_fx = float(from_K[0, 0]) * sx
+    implied_fy = float(from_K[1, 1]) * sy
+    fx = float(to_K[0, 0])
+    fy = float(to_K[1, 1])
     if fx <= 0 or fy <= 0:
         return True
     return (
