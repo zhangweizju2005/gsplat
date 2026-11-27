@@ -93,6 +93,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .depth import read_depth
+
 FORMAT_ID = "surfel-feedforward/1"
 
 #: Manifest key order is fixed so a diff between two bundles is readable.
@@ -199,39 +201,27 @@ def save_depth_npy(depth: np.ndarray, path: str | Path) -> Path:
 
 
 def load_depth_any(path: str | Path) -> np.ndarray:
-    """Read a depth map from ``.npy`` or a 16-bit PNG, without OpenEXR.
+    """Read a depth map, raising instead of returning ``None``.
 
-    Mirrors :func:`surfel.data.depth.read_depth` but raises instead of returning
-    ``None``: inside the exporter an unreadable depth is an error, not a signal.
+    Wraps :func:`surfel.data.depth.read_depth` -- the one reader the project
+    keeps for the depth containers (.npy, .exr, 16-bit PNG) -- and translates
+    its "absent or unreadable -> ``None``" contract into the exporter's error
+    contract, where an unreadable depth is an error, not a signal. Container
+    semantics (EXR env gating, uint16 scaling, single-channel squeeze) live in
+    that one function.
     """
     p = Path(path)
-    if p.suffix.lower() == ".npy":
-        arr = np.load(p, allow_pickle=False)
-    else:
-        import os
-
-        import cv2
-
-        # OpenCV gates the EXR codec behind this variable, and reads it when
-        # imgcodecs initialises. Setting it here is defensive: a caller that set
-        # it before importing cv2 is unaffected, and one that did not still gets
-        # the codec when the wheel has it.
+    if not p.exists():
+        raise FileNotFoundError(f"no depth map: {p}")
+    arr = read_depth(p)
+    if arr is None:
+        hint = ""
         if p.suffix.lower() == ".exr":
-            os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
-        arr = cv2.imread(str(p), cv2.IMREAD_UNCHANGED | cv2.IMREAD_ANYDEPTH)
-        if arr is None:
-            hint = ""
-            if p.suffix.lower() == ".exr":
-                hint = (
-                    " (this OpenCV build may lack the OpenEXR codec; the 5.1.0 "
-                    "wheel does, the 4.x wheels do not)"
-                )
-            raise ValueError(f"cannot read depth {p}{hint}")
-        if arr.dtype == np.uint16:
-            arr = arr.astype(np.float32) / 65535.0
-    arr = np.asarray(arr, dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[..., 0]
+            hint = (
+                " (this OpenCV build may lack the OpenEXR codec; the 4.x "
+                "wheels have it, 5.1.0 does not)"
+            )
+        raise ValueError(f"cannot read depth {p}{hint}")
     return arr
 
 
