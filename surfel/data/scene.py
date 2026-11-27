@@ -23,6 +23,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .depth import needs_ray_remap
+
 
 @dataclass
 class Camera:
@@ -66,21 +68,15 @@ class Camera:
 
     @property
     def depth_grid_differs(self) -> bool:
-        """Whether depth needs ray-remapping rather than a plain resize."""
+        """Whether depth needs ray-remapping rather than a plain resize.
+
+        Delegates to :func:`surfel.data.depth.needs_ray_remap` so the rule --
+        and its focal tolerance -- exists in exactly one place.
+        """
         if self.depth_K is None or self.depth_hw is None:
             return False
-        if self.depth_hw == (self.height, self.width):
-            return False
-        # Compare the intrinsics that the *same* grid scaling would imply.
-        sx = self.width / float(self.depth_hw[1])
-        sy = self.height / float(self.depth_hw[0])
-        fx_implied = float(self.depth_K[0, 0]) * sx
-        fy_implied = float(self.depth_K[1, 1]) * sy
-        return (
-            abs(fx_implied - float(self.K[0, 0])) / max(float(self.K[0, 0]), 1e-9)
-            > 0.01
-            or abs(fy_implied - float(self.K[1, 1])) / max(float(self.K[1, 1]), 1e-9)
-            > 0.01
+        return needs_ray_remap(
+            tuple(self.depth_hw), self.depth_K, (self.height, self.width), self.K
         )
 
     def summary(self) -> str:
