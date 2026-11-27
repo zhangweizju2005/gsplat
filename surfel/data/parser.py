@@ -22,9 +22,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:  # annotation only; read_bundle is imported lazily below
+    from .feedforward import LoadedBundle
 
 from ..config.schema import Config
 from .colmap_io import ColmapModel, ColmapCamera, read_colmap_model
@@ -557,35 +560,18 @@ def _sample_depths(cameras: Sequence[Camera], max_frames: int = 32) -> Optional[
 # --------------------------------------------------------------------------
 # Feed-forward bundle parser
 # --------------------------------------------------------------------------
-def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
-    """Parse a ``surfel-feedforward/1`` bundle into a train/val :class:`Split`.
+# Feed-forward bundle parser
+# --------------------------------------------------------------------------
+def _ff_refuse_unhonoured_config(cfg: Config, bundle: "LoadedBundle") -> None:
+    """Refuse what a bundle cannot honour instead of silently ignoring it.
 
-    A bundle already carries poses, per-frame intrinsics and (optionally) depth,
-    so this path skips SfM entirely: there is no COLMAP model, no triangulated
-    cloud, and the initial points come from DGI over the bundle's own depth.
-
-    Two invariants are enforced here rather than downstream:
-
-    * **K belongs to the depth grid.** The bundle states ``depth_grid``
-      separately from ``image_grid``; each :class:`Camera` therefore carries
-      ``depth_K``/``depth_hw`` so DGI unprojects with the right intrinsics and
-      depth supervision knows the grids differ.
-    * **Nothing assumes the two grids match.** Colour lookup during DGI goes
-      through normalised coordinates.
-
-    ``data.init_points`` still gates the cloud: ``"depth"`` uses DGI,
-    ``"none"`` starts from an empty cloud, and ``"sparse"`` is refused because a
-    bundle has no sparse points.
+    Both of these are COLMAP-path concepts that a bundle cannot honour, and
+    silently ignoring either produces a run whose config does not describe it:
+    `image_dirs` is a search order for locating files named by the SfM model,
+    while a bundle pins each frame's image path in `frames.json`; and
+    `init_points="sparse"` needs a points3D cloud this format does not carry.
+    The project's rule is to refuse rather than guess, so they raise here.
     """
-    from .feedforward import read_bundle
-
-    bundle = read_bundle(cfg.data.path)
-    # Both of these are COLMAP-path concepts that a bundle cannot honour, and
-    # silently ignoring either produces a run whose config does not describe it:
-    # `image_dirs` is a search order for locating files named by the SfM model,
-    # while a bundle pins each frame's image path in `frames.json`; and
-    # `init_points="sparse"` needs a points3D cloud this format does not carry.
-    # The project's rule is to refuse rather than guess, so they raise here.
     if cfg.data.image_dir is not None:
         raise DatasetError(
             "data.image_dir is not used by a feed-forward bundle: each frame's "
@@ -605,36 +591,29 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
             "bundle has none. Use init_points='depth' (DGI)."
         )
 
-    notes: List[str] = [
-        f"bundle: {bundle.root} (format {bundle.manifest.get('format')})",
-        f"  source={bundle.manifest.get('source')} "
-        f"images={bundle.image_grid[0]}x{bundle.image_grid[1]}"
-        + (
-            f" depth={bundle.depth_grid[0]}x{bundle.depth_grid[1]}"
-            if bundle.depth_grid
-            else " depth=none"
-        ),
-        "  poses are camera-to-world, OpenCV convention; no SfM model was read",
-    ]
 
-    # Render resolution. A bundle's images are whatever the front end was run on,
-    # so the same three knobs the COLMAP path honours must be honoured here too --
-    # otherwise `data.factor` is silently ignored on bundle input and a
-    # bundle-based run cannot be compared with a COLMAP run of the same scene
-    # (the failure mode this project treats as its most expensive bug class).
-    #
-    # ``ResolutionPolicy`` is reused rather than re-implemented: it is where the
-    # `target_long_edge` overrides `factor`, `min_long_edge` floors it, and K is
-    # scaled by the ratio *actually* achieved after rounding. A second copy of
-    # those rules is how the two paths drifted apart in the first place.
+def _ff_resolve_render_grid(
+    cfg: Config, bundle: "LoadedBundle", notes: List[str]
+) -> Tuple[int, int]:
+    """Resolve the render grid with the same policy the COLMAP path uses.
+
+    A bundle's images are whatever the front end was run on, so the same three
+    knobs the COLMAP path honours must be honoured here too -- otherwise
+    `data.factor` is silently ignored on bundle input and a bundle-based run
+    cannot be compared with a COLMAP run of the same scene (the failure mode
+    this project treats as its most expensive bug class).
+
+    ``ResolutionPolicy`` is reused rather than re-implemented: it is where the
+    `target_long_edge` overrides `factor`, `min_long_edge` floors it, and K is
+    scaled by the ratio *actually* achieved after rounding. A second copy of
+    those rules is how the two paths drifted apart in the first place.
+    """
     policy = ResolutionPolicy(
         factor=cfg.data.factor,
         target_long_edge=cfg.data.target_long_edge,
         min_long_edge=cfg.data.min_long_edge,
     )
-    resolved = policy.resolve(
-        (int(bundle.image_grid[0]), int(bundle.image_grid[1]))
-    )
+    resolved = policy.resolve((int(bundle.image_grid[0]), int(bundle.image_grid[1])))
     render_w, render_h = resolved.width, resolved.height
     if (render_w, render_h) != (bundle.image_grid[0], bundle.image_grid[1]):
         notes.append(
@@ -647,7 +626,17 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
             f"render long edge {max(render_w, render_h)} is below "
             f"data.min_long_edge={cfg.data.min_long_edge}"
         )
+    return render_w, render_h
 
+
+def _ff_build_cameras(
+    cfg: Config,
+    bundle: "LoadedBundle",
+    render_w: int,
+    render_h: int,
+    notes: List[str],
+) -> List[Camera]:
+    """One :class:`Camera` per bundle frame, K rescaled onto the render grid."""
     def _render_K(K_depth: np.ndarray) -> np.ndarray:
         """Depth-grid K -> render-grid K, in one isotropic step when possible."""
         if bundle.depth_grid is None:
@@ -697,11 +686,22 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
             f"bundle has {len(sizes)} distinct image sizes {sorted(sizes)}; "
             "re-export at a single resolution"
         )
+    return cameras
 
+
+def _ff_apply_gauge(
+    cfg: Config,
+    bundle: "LoadedBundle",
+    cameras: List[Camera],
+    notes: List[str],
+) -> Tuple[Optional[Sim3], Optional[GaugeApplication], List[str]]:
+    """Normalise the bundle's arbitrary gauge, poses and depth together.
+
+    A bundle is defined up to a similarity. Whether to normalise it, and from
+    which statistic, is the config's decision -- not this function's.
+    """
     c2ws = np.stack([c.cam_to_world for c in cameras], axis=0)
 
-    # Gauge: a bundle is defined up to a similarity. Whether to normalise it, and
-    # from which statistic, is the config's decision -- not this function's.
     depth_sample = None
     if cfg.gauge.scale_source == "depth_p99" and bundle.has_depth:
         chunks = []
@@ -750,11 +750,18 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
             for cam in cameras:
                 cam.depth_scale *= sim.s
             gauge_app.applied_to_depth = True
-    notes.extend(gauge_notes)
+    return sim, gauge_app, gauge_notes
 
-    # Initial cloud. DGI runs *after* the gauge so the cloud inherits the same
-    # similarity as the poses and the per-frame depth_scale; doing it before
-    # would leave points and cameras in two different frames.
+
+def _ff_initial_cloud(
+    cfg: Config, cameras: List[Camera], notes: List[str]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Initial cloud from the bundle's own depth (DGI), after the gauge.
+
+    DGI runs *after* the gauge so the cloud inherits the same similarity as the
+    poses and the per-frame depth_scale; doing it before would leave points and
+    cameras in two different frames.
+    """
     mode = cfg.data.init_points
     if mode == "depth":
         pts, rgb, dgi_notes = _dgi_points(cameras, cfg, seed=cfg.train.seed)
@@ -765,6 +772,54 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
         notes.append("init cloud: empty (no points; densification has no seed)")
     else:  # pragma: no cover - refused above
         raise DatasetError(f"unknown init_points mode {mode!r}")
+    return pts, rgb
+
+
+def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
+    """Parse a ``surfel-feedforward/1`` bundle into a train/val :class:`Split`.
+
+    A bundle already carries poses, per-frame intrinsics and (optionally) depth,
+    so this path skips SfM entirely: there is no COLMAP model, no triangulated
+    cloud, and the initial points come from DGI over the bundle's own depth.
+
+    Two invariants are enforced here rather than downstream:
+
+    * **K belongs to the depth grid.** The bundle states ``depth_grid``
+      separately from ``image_grid``; each :class:`Camera` therefore carries
+      ``depth_K``/``depth_hw`` so DGI unprojects with the right intrinsics and
+      depth supervision knows the grids differ.
+    * **Nothing assumes the two grids match.** Colour lookup during DGI goes
+      through normalised coordinates.
+
+    ``data.init_points`` still gates the cloud: ``"depth"`` uses DGI,
+    ``"none"`` starts from an empty cloud, and ``"sparse"`` is refused because a
+    bundle has no sparse points.
+
+    The phases live in the ``_ff_*`` helpers above; this body is the order they
+    run in and the Scene/Split/Report assembly, nothing more.
+    """
+    from .feedforward import read_bundle
+
+    bundle = read_bundle(cfg.data.path)
+    _ff_refuse_unhonoured_config(cfg, bundle)
+
+    notes: List[str] = [
+        f"bundle: {bundle.root} (format {bundle.manifest.get('format')})",
+        f"  source={bundle.manifest.get('source')} "
+        f"images={bundle.image_grid[0]}x{bundle.image_grid[1]}"
+        + (
+            f" depth={bundle.depth_grid[0]}x{bundle.depth_grid[1]}"
+            if bundle.depth_grid
+            else " depth=none"
+        ),
+        "  poses are camera-to-world, OpenCV convention; no SfM model was read",
+    ]
+
+    render_w, render_h = _ff_resolve_render_grid(cfg, bundle, notes)
+    cameras = _ff_build_cameras(cfg, bundle, render_w, render_h, notes)
+    sim, gauge_app, gauge_notes = _ff_apply_gauge(cfg, bundle, cameras, notes)
+    notes.extend(gauge_notes)
+    pts, rgb = _ff_initial_cloud(cfg, cameras, notes)
 
     final_c2ws = np.stack([c.cam_to_world for c in cameras], axis=0)
     q = depth_quantiles(final_c2ws, pts)
@@ -791,6 +846,7 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
     if val is not None:
         assert not ({c.name for c in train.cameras} & {c.name for c in val.cameras})
 
+    sizes = {(c.width, c.height) for c in cameras}
     report = ParseReport(
         image_dir=str(bundle.root / "images"),
         render_sizes=sorted(set(sizes)),  # per-frame list -> distinct grids
@@ -817,6 +873,8 @@ def parse_feedforward(cfg: Config) -> Tuple[Split, ParseReport]:
         notes=notes,
     )
     return Split(train=train, val=val), report
+
+
 def parse_dataset(cfg: Config) -> Tuple[Split, ParseReport]:
     """Dispatch on ``data.parser``: COLMAP model or a feed-forward bundle."""
     kind = getattr(cfg.data, "parser", "colmap")
