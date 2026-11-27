@@ -31,22 +31,24 @@ from .feedforward import (
     read_opencv_yaml,
     save_depth_npy,
 )
+from .diagnostics import (
+    GaugeMismatchError,
+    check_pose_point_consistency,
+    projected_footprint_px,
+)
 from .gauge import (
     Gauge,
     GaugeApplication,
-    GaugeMismatchError,
     GaugeSource,
     Sim3,
     apply_gauge,
     camera_extent,
     check_compatible,
-    check_pose_point_consistency,
     depth_quantiles,
     derive_scale,
     derive_scene_scale,
     estimate_sim3,
     needs_alignment,
-    projected_footprint_px,
     sim3_residual,
     trajectory_span,
 )

@@ -431,7 +431,7 @@ def build_strategy(
             raise ValueError(
                 "density.footprint_compensate=True requires measured_footprint "
                 "(the median splat radius in render pixels, from "
-                "surfel.data.gauge.projected_footprint_px). Defaulting it would "
+                "surfel.data.diagnostics.projected_footprint_px). Defaulting it would "
                 "silently reintroduce the resolution dependence."
             )
         threshold_scale = footprint_threshold_scale(measured_footprint, cfg)

@@ -291,14 +291,14 @@ class Trainer:
         similarity applied to the wrong side of a transform leaves every
         internal ratio within ~25% of the correct value, so no cheap runtime
         check can detect it -- see
-        :func:`surfel.data.gauge.check_pose_point_consistency` for the numbers.
+        :func:`surfel.data.diagnostics.check_pose_point_consistency` for the numbers.
         What this does catch is the severe end: sub-pixel splats (which the
         rasteriser silently drops) and points behind the cameras.
 
         The absolute ``camera_radius`` is logged too, because comparing it
         against a reference run is the only signal that actually discriminates.
         """
-        from ..data.gauge import check_pose_point_consistency
+        from ..data.diagnostics import check_pose_point_consistency
 
         stats = check_pose_point_consistency(self.split.train)
         r50 = stats["radius_p50"]
