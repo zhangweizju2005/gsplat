@@ -56,8 +56,15 @@ from .resolution import (
 from .scene import Camera, Scene, Split, scene_subset
 
 
-class DatasetError(RuntimeError):
-    """A dataset cannot be used as configured, for a stated reason."""
+class DatasetError(ValueError):
+    """A dataset cannot be used as configured, for a stated reason.
+
+    ``ValueError`` rather than ``RuntimeError`` on purpose: a bad
+    dataset/config pairing is the common failure for a new run, and the CLI's
+    clean-message path (``main()`` catching ``ValueError``/``KeyError``) should
+    cover it instead of printing a traceback. ``GaugeMismatchError`` already
+    made the same choice.
+    """
 
 
 @dataclass
