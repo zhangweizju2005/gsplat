@@ -49,6 +49,50 @@
 > **关键换算**：`rel_step = means_lr_绝对 / kNN_spacing`，
 > 其中 `means_lr_绝对 = cfg.train.lr.means × spatial_lr_scale × scene_scale ≈ means × 1.0654`。
 > 所有 `rel_step` 均按此式反推得到绝对值。
+> （若用 `means_per_spacing`，则 `means_lr_绝对 = rel_step × spacing × spatial_lr_scale`，
+> `scene_scale` 在 `create_splats_2dgs` 与换算两处相消，见 `surfel/train/trainer.py:_setup_model`。）
+
+### 0.1 构造规则与可复现性（2026-11-28 增补）
+
+**本表所有非"破损"臂的构造是混合 gauge**：位姿用 COLMAP 原样（不施加 Sim(3)），
+深度用 Scal3R 原生值 × `sim.s` 换算进 COLMAP gauge，DGI 用**深度网格自己的内参**
+（518×322）反投影，渲染 K 用 **COLMAP 模型内参按解码尺寸缩放**，与深度内参无关。
+归一化是**纯缩放**：`s_norm = derive_scale(extent)` 施加于位姿与点云，
+`apply_to_depth=False`（深度监督关闭，深度在 DGI 之后不再参与）。
+
+逐条规则与实现见 `scripts/repro_garden_doc13.py`（`build_scene`）：
+
+1. 位姿是参考系，原样使用。`Sim3.apply_to_reference_poses` 返回输入并在 target
+   非 colmap 时抛错——把 Scal3R→COLMAP 的相似变换再乘到 COLMAP 位姿上
+   （即臂 5 的错误）在这条路径上写不出来。
+2. Scal3R 深度 × `sim.s`，随几何一起换算 gauge。
+3. DGI 用深度网格自己的内参。
+4. 渲染 K 来自 COLMAP 模型，按解码尺寸缩放。
+5. `means_lr` 以 `means_per_spacing`（kNN 间距/步）表述。
+
+**三个常数是 per-Scal3R-run 的，不可跨 run 迁移**：`sim.s`、`f_depth`、Sim(3) 残差
+取决于哪一次 Scal3R 推理。2026-11-28 在另一台机器用重新推理的 Scal3R run
+（185 帧）复建本表行 13 时，实测 `sim.s=5.552626`（本表 5.130892，+8.2%）、
+`f_depth=377.748`（本表 379.918）、残差 **0.509%**（本表 0.300%）；
+`scene_scale` 仍复现（1.06433 vs 1.0654），行 13 结果见 §8。
+
+**`s_norm` 的定义**：`1/trajectory_span`，即相机中心**包围盒对角线**的倒数
+（garden：12.4458 → 0.080348）。**不是** `1/camera_extent`（离质心最大距离，
+garden 4.4867 → 0.2229）。两个"extent"在 `surfel/data/gauge.py` 里都存在，
+用错函数会得到 2.8 倍的偏差且不报错。
+
+**不要经 `parse_feedforward` 复建本表**：该 parser 假设 bundle 内深度与位姿
+**同 gauge**，只把归一化因子乘到深度上，从不乘 Scal3R→COLMAP 的 `sim.s`。
+"Scal3R 深度 + COLMAP 位姿"的混合 gauge 输入经它处理后，DGI 点云会被压向相机
+`sim.s` 倍（实测 kNN 间距 1.257e-3，正确构造换算到同一 gauge 为 7.0e-3，
+比值 5.57 ≈ `sim.s`）——即 §6.2 规则 2 的违反，症状与 §10 案例 #19 同类。
+混合 gauge 必须走 §0.1 的显式构造。
+
+**帧名对齐是大小写敏感的**：Scal3R 读取器的 `_resolve_image`
+（`surfel/data/scal3r.py`）按 `name_map.json` / `runtime/image_manifest.txt`
+给出的文件名逐字查找，无大小写回退。manifest 记录 `DSC07956.jpg` 而
+`images_4/` 里是 `DSC07956.JPG` 时，185 帧全部匹配失败且只报
+"no usable frames"。需要写一份指向真实文件名的 `name_map.json`。
 
 ---
 
@@ -202,9 +246,9 @@ PSNR 变化仅 0.48 dB —— **是效率参数，不是质量参数**。
 
 ## 6. 配置参数速查：本表各行实际使用值
 
-| 参数 | 行 1–6（早期） | 行 7–11（LR 扫描） | 行 12（归因 A） | 行 13（归因 B，= 当前 `aerial`） | 行 14（归因 C） |
+| 参数 | 行 1–6（早期） | 行 7–11（LR 扫描） | 行 12（归因 A） | 行 13（归因 B；**≠ 当前 `aerial`**，见表下注） | 行 14（归因 C） |
 |---|---|---|---|---|---|
-| `train.lr.means` | 1.6e-4 | 1.34e-6 ~ 1.34e-4 | 1.34e-5 | 1.34e-5 | 1.34e-4 |
+| `train.lr.means` | 1.6e-4 | 1.34e-6 ~ 1.34e-4 | 1.34e-5 | 1.34e-5 *（派生值）* | 1.34e-4 |
 | `train.lr.means_per_spacing` | *未设置* | *未设置* | *未设置* | **0.01** | *未设置* |
 | `train.lr.decay_means` | False | False | False | False | False |
 | `train.spatial_lr_scale` | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
@@ -231,6 +275,23 @@ PSNR 变化仅 0.48 dB —— **是效率参数，不是质量参数**。
 > 行 7–14 为 0.1/3000。行 1–6 与 7–14 因此**不能直接跨组比较绝对值**；
 > 表内所有对照结论都取自同一组内部。
 
+> **行 13 与当前 `aerial` profile 的两处差异（2026-11-28 核实）**：
+>
+> 1. `decay_means`：本表全部行（含行 13）为 **False**；当前 `aerial` profile
+>    自 `51d6940f` 起一直是 **True**。实测同一构造下 True 比 False 低
+>    **0.37 dB**（25.272 vs 25.644，2026-11-28 复现，见 §8）。
+> 2. gauge：本表臂为 `gauge.mode=none` + 体外 `derive_scale(extent)` 归一；
+>    当前 `aerial` 为 `gauge.mode=normalize` + `scale_source=depth_p99`。
+>    两者给出不同的归一化常数（0.080348 vs 0.3618）与不同的 `scene_scale`
+>    （1.0654 vs ~0.865）。
+>
+> 因此**照抄 `--profile aerial` 不能复现本表任何一行**；复建需按 §0.1 的
+> 显式构造（`scripts/repro_garden_doc13.py`）。
+>
+> 另外，行 13 列里的 `train.lr.means=1.34e-5` 是 `0.01 × spacing` 的**派生值**，
+> 不是配置项：当前 `Config.validate()` 拒绝同时设置 `means`（≠默认值）与
+> `means_per_spacing`。写配置时只应设 `means_per_spacing`。
+
 ---
 
 ## 7. 未在本表内 / 不可复现的项
@@ -246,3 +307,41 @@ PSNR 变化仅 0.48 dB —— **是效率参数，不是质量参数**。
 > **单 seed 是本表最大的方法论弱点。** §1.1 中 0.22 dB 的"阈值在坏 LR 下无效"
 > 与 0.67 dB 的"低阈值更好"都在该噪声带附近，结论方向可信（多重证据一致），
 > 但精确幅度不可引用。
+
+> **更正（2026-11-28）：本表并非"单 seed"，而是完全未播种。**
+> `train.seed` 配置项存在、写入 manifest，但从未接入 torch/numpy 的全局 RNG
+> （`surfel/` 内无任何 `manual_seed` 调用；它只传给 DGI 的下采样 `default_rng`）。
+> 初始四元数 `torch.rand`、DataLoader 洗牌顺序均随进程变化。
+> 实测同构造 7000 步重跑差 **0.013 dB**（21.401 vs 21.388，garden 1297×840），
+> 即本硬件上实际复现精度约 ±0.01 dB——比"单 seed"更差，但对结论量级无影响。
+
+---
+
+## 8. 行 13 的复现记录（2026-11-28，另一台机器/另一次 Scal3R 推理）
+
+按 §0.1 的构造规则重建行 13（COLMAP 位姿 + Scal3R 深度 DGI，1297×840，
+7000 步，161/24 split，纯 RGB），原始 `train.log` 存于
+`/home/aic/garden_repro/<臂名>/train.log`。
+
+| 臂 | 与行 13 的差异 | **val PSNR** | val SSIM | 高斯 | 与参考值之差 |
+|---|---|---|---|---|---|
+| **doc13** | 无（`decay_means=False`） | **25.644** | 0.8165 | 3.46 M | **-0.041** vs 25.685 |
+| doc13_decay | `decay_means=True` | 25.272 | 0.7976 | 3.18 M | -0.372 vs doc13 |
+
+两条独立对账：
+
+* doc13 vs 本表行 13（25.685）：**-0.04 dB**，在 §7 声明的 ±0.1 dB 噪声带内；
+  SSIM 0.8165 vs 0.8181，高斯 3.46 M vs 3.43 M。
+* doc13_decay vs 独立第三方同配置运行（`decay_means=True`，25.216）：
+  **+0.06 dB**。两条链路（不同机器、不同 Scal3R run、不同硬件）在各自
+  `decay_means` 设定下互相吻合到 0.06 dB。
+
+**结论**：行 13 可复现，前提是按 §0.1 构造。`decay_means=True` 的代价
+**-0.37 dB** 是本轮新量化的，它解释了"同一构造两台机器差 0.4 dB"的大部分。
+
+**与 §14.9 的关系（重要更正）**：行 13 的构造先于 `parse_feedforward` 存在，
+是**COLMAP 位姿 + DGI 点云**，不是前馈位姿。此前两轮把"经 `parse_feedforward`
+喂入混合 gauge bundle"的结果（20.97 / 22.39）与行 13 直接比较是**无效比较**——
+该 parser 对混合 gauge 输入会把 DGI 点云压向相机 `sim.s` 倍（见 §0.1），
+构造本身错误，数字不可引用。§14.9.5 中"garden 与 f0_gtpose 的残差归因"若
+引用了这两个数，需按本节重估。
