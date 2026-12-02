@@ -30,6 +30,7 @@ reason.
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal
 
 from .schema import Config
@@ -231,6 +232,59 @@ def apply_profile(cfg: Config, name: str) -> Config:
 def make_profile_config(name: str) -> Config:
     """A fresh config with only the profile applied (no file, no overrides)."""
     return apply_profile(Config(), name)
+
+
+# --------------------------------------------------------------------------
+# Recipes: named, versioned YAML configs shipped with the package
+# --------------------------------------------------------------------------
+# A recipe reproduces one measured arm. Profiles are coarse scene-class presets;
+# a recipe pins every value that arm actually used, including the ones no profile
+# sets. Reconstructing a measured arm from `--profile` plus a dozen `--set` flags
+# is how a run silently stops matching the arm it claims to reproduce: the flags
+# end up in a shell history instead of in the repository, and the profile's own
+# docstring cannot say which combination was measured.
+def recipe_dir() -> Path:
+    """Directory holding the shipped recipe YAMLs."""
+    return Path(__file__).resolve().parent / "configs"
+
+
+def recipe_names() -> list[str]:
+    """Available recipe stems (file names without the ``.yaml`` suffix)."""
+    d = recipe_dir()
+    if not d.is_dir():  # pragma: no cover - packaging without data files
+        return []
+    return sorted(p.stem for p in d.glob("*.yaml"))
+
+
+def recipe_path(name: str) -> Path:
+    """Resolve a recipe name (or an explicit path) to a file, or raise."""
+    if not name:
+        raise KeyError(f"empty recipe name; available: {recipe_names()}")
+    # An explicit path is accepted so a local experiment YAML resolves the same
+    # way; a bare name is looked up in the shipped directory.
+    given = Path(name).expanduser()
+    if given.suffix in (".yaml", ".yml") or given.is_file():
+        if given.is_file():
+            return given.resolve()
+        raise KeyError(f"recipe file not found: {given}")
+    p = recipe_dir() / f"{name}.yaml"
+    if not p.is_file():
+        raise KeyError(
+            f"unknown recipe {name!r}; available: {recipe_names()} "
+            f"(looked in {recipe_dir()})"
+        )
+    return p
+
+
+__all__ = [
+    "profile_names",
+    "profile_overrides",
+    "apply_profile",
+    "make_profile_config",
+    "recipe_dir",
+    "recipe_names",
+    "recipe_path",
+]
 
 
 __all__ = [

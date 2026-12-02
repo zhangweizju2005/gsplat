@@ -50,6 +50,7 @@ from ..model.splats import (
 )
 from . import losses as L
 from .density import InstrumentedStrategy, build_strategy, describe_thresholds
+from .pose import pose_lr_at, pose_step_due
 
 
 @dataclass
@@ -412,24 +413,42 @@ class Trainer:
     def _setup_optional_modules(self) -> None:
         self.pose_module = None
         self.pose_optimizers: List[torch.optim.Optimizer] = []
+        self.pose_accum = 1
         if self.cfg.train.pose_opt:
             from .pose import CameraOptModule
 
             self.pose_module = CameraOptModule(len(self.trainset)).to(self.device)
             self.pose_module.zero_init()
+            self.pose_accum = max(1, int(self.cfg.train.pose_opt_accum))
+            # ``sqrt(batch)`` is gsplat's convention for the model LRs and this
+            # mirrors it: a larger batch averages more gradients, so the step can
+            # be larger without changing the update magnitude per frame. The
+            # pose optimiser used to take the raw ``pose_opt_lr``, which made the
+            # measured recipe non-transferable to any batch size but 1.
+            pose_lr0 = self.cfg.train.pose_opt_lr * float(
+                max(1, self.cfg.train.batch_size)
+            ) ** 0.5
             self.pose_optimizers = [
                 torch.optim.Adam(
                     self.pose_module.parameters(),
-                    lr=self.cfg.train.pose_opt_lr,
+                    lr=pose_lr0,
                     weight_decay=self.cfg.train.pose_opt_reg,
                 )
             ]
             # This is implemented but off by default because it has measured
             # negative in five arms across two gauges. Saying so at startup keeps
             # a later reader from assuming it was on by oversight.
+            sched = "constant"
+            if self.cfg.train.pose_opt_lr_final is not None:
+                sched = (
+                    f"decay -> {self.cfg.train.pose_opt_lr_final:.2e} over "
+                    f"{self.cfg.train.pose_opt_horizon} steps (absolute), then hold"
+                )
             self._emit(
-                "pose opt     : ENABLED (measured negative in this project's "
-                f"history; lr={self.cfg.train.pose_opt_lr:.2e})"
+                "pose opt     : ENABLED (measured negative on mixed-gauge benches; "
+                "positive on the single-gauge Scal3R bench only with the full "
+                f"recipe) lr={pose_lr0:.2e} x sqrt(batch), accum={self.pose_accum}, "
+                f"{sched}"
             )
 
         self.app_module = None
@@ -476,6 +495,26 @@ class Trainer:
     # ------------------------------------------------------------------
     # One step
     # ------------------------------------------------------------------
+    def _pose_lr_step(self, step: int) -> None:
+        """Write the scheduled pose LR onto the optimiser before it may step.
+
+        The base LR stored at setup already includes the ``sqrt(batch)`` factor;
+        the schedule only multiplies it by the decayed ratio, so the horizon and
+        endpoint stay meaningful if the batch size changes.
+        """
+        if not self.pose_optimizers:
+            return
+        cfg = self.cfg.train
+        lr0 = cfg.pose_opt_lr * float(max(1, cfg.batch_size)) ** 0.5
+        lr = pose_lr_at(
+            step,
+            lr_init=lr0,
+            lr_final=cfg.pose_opt_lr_final,
+            horizon=cfg.pose_opt_horizon,
+        )
+        for opt in self.pose_optimizers:
+            opt.param_groups[0]["lr"] = lr
+
     def _sh_degree_at(self, step: int) -> int:
         interval = self.cfg.model.sh_degree_interval
         if not interval:
@@ -547,7 +586,18 @@ class Trainer:
         for opt in self.optimizers.values():
             opt.step()
             opt.zero_grad(set_to_none=True)
-        for opt in self.pose_optimizers + self.app_optimizers:
+        if self.pose_optimizers:
+            # Pose gradients accumulate across ``pose_accum`` iterations before a
+            # step. With batch_size=1 a single frame's gradient makes a useful lr
+            # oscillate; accumulating 25 frames took net/path 0.081 -> 0.40. The
+            # schedule is keyed on the absolute step count (see pose_lr_at), so it
+            # behaves identically whether or not accumulation is on.
+            self._pose_lr_step(step)
+            if pose_step_due(step, self.pose_accum):
+                for opt in self.pose_optimizers:
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+        for opt in self.app_optimizers:
             opt.step()
             opt.zero_grad(set_to_none=True)
 
@@ -647,6 +697,24 @@ class Trainer:
                 name: opt.param_groups[0]["lr"]
                 for name, opt in self.optimizers.items()
             },
+            # The per-image pose deltas. Without these a checkpoint cannot be
+            # evaluated under the only valid cameraopt protocol
+            # (val@transplant: apply the nearest training frame's delta to each
+            # val frame). Omitting them meant the protocol could only be run
+            # from within the training process, so the CLI's own
+            # ``--eval-only`` reported the *invalid* val@raw number instead --
+            # the artifact that once made cameraopt look monotonically
+            # negative (19.700 vs 21.229 on the same deltas).
+            "pose_deltas": (
+                self.pose_module.deltas.detach().cpu()
+                if self.pose_module is not None
+                else None
+            ),
+            "pose_optimizer_state": (
+                self.pose_optimizers[0].state_dict()
+                if self.pose_optimizers
+                else None
+            ),
             "config": self.cfg.to_dict(),
             "scene_scale": self.scene_scale,
             "depth_scale": self.depth_scale,
@@ -740,6 +808,37 @@ class Trainer:
                         self.optimizers[name].param_groups[0]["lr"] = float(lr)
 
         self.step = int(payload.get("step", 0))
+        saved_deltas = payload.get("pose_deltas")
+        if saved_deltas is not None:
+            if self.pose_module is None:
+                raise RuntimeError(
+                    "checkpoint carries per-image pose deltas but this config has "
+                    "train.pose_opt=False; the deltas cannot be applied and "
+                    "silently dropping them would evaluate the uncorrected poses. "
+                    "Re-run with pose_opt enabled (the same recipe as the "
+                    "checkpoint) or evaluate a checkpoint that has none."
+                )
+            deltas = saved_deltas.detach().to(self.device)
+            live = self.pose_module.deltas
+            if tuple(deltas.shape) != tuple(live.shape):
+                raise RuntimeError(
+                    f"checkpoint pose deltas are {tuple(deltas.shape)} but the live "
+                    f"camera count is {tuple(live.shape)}; the split changed "
+                    "between the run and this evaluation"
+                )
+            # In place, for the same reason parameters are: the optimiser built
+            # in _setup_optional_modules holds this exact tensor.
+            with torch.no_grad():
+                live.copy_(deltas)
+            pose_state = payload.get("pose_optimizer_state")
+            if pose_state is not None and self.pose_optimizers:
+                try:
+                    self.pose_optimizers[0].load_state_dict(pose_state)
+                except (ValueError, KeyError) as exc:
+                    print(
+                        f"WARNING: could not restore pose optimizer state ({exc}); "
+                        "its momenta restart from zero"
+                    )
         state = payload.get("strategy_state")
         if state is not None:
             _restore_strategy_state(self.strategy_state, state, self.device)

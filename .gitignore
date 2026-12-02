@@ -139,3 +139,5 @@ results
 planning/*.html
 
 scratch/**
+# Training outputs (checkpoints, resolved configs, run manifests)
+outputs/

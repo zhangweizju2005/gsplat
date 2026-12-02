@@ -2,36 +2,52 @@
 
 Usage
 -----
+**Prefer recipes.** A recipe is a complete YAML, shipped in
+``surfel/config/configs/``, that reproduces one measured arm::
+
+    # what ships
+    python -m surfel.train.run --list-recipes
+
+    # reproduce a measured arm (the normal way to start a run)
+    python -m surfel.train.run --recipe garden_2_sfm_dgi_nocamopt
+
+    # a local YAML is accepted the same way
+    python -m surfel.train.run --recipe /path/to/run.yaml
+
+A recipe pins every value the arm used, including the ones no profile sets. The
+flags below remain available, but assembling a reproducible run out of
+``--profile`` plus a dozen ``--set`` items is how a run silently stops matching
+the arm it claims to reproduce: those flags live in a shell history instead of
+in the repository. Use ``--set`` for a deliberate single-parameter experiment on
+top of a recipe, and record the recipe name it started from.
+
 ::
 
-    # aerial scene, archive-comparable 7000 steps
-    python -m surfel.train.run --profile aerial --data.path /data/city_block
-
-    # a YAML file, with two dotted overrides applied on top of it
-    python -m surfel.train.run --config runs/my.yaml \\
-        --set train.max_steps=30000 --set model.packed=true
-
-    # resume, and re-evaluate the final checkpoint afterwards
-    python -m surfel.train.run --profile aerial --data.path /data/blk \\
+    # resume from a checkpoint (the checkpoint carries the config)
+    python -m surfel.train.run --recipe garden_3_scal3r_dgi_camopt \\
         --resume outputs/blk/ckpts/step_007000.pt
 
     # evaluate only, using the config stored inside the checkpoint
     python -m surfel.train.run --eval-only outputs/blk/ckpts/final.pt
 
     # print what a run would do, without touching the GPU
-    python -m surfel.train.run --profile aerial --data.path /data/blk --dry-run
+    python -m surfel.train.run --recipe garden_1_sfm_sparse --dry-run
 
 Design notes
 ------------
 **One resolution order, stated once.** Values are layered as
 
-    dataclass defaults  ->  --config YAML  ->  --profile  ->  --set k=v
+    dataclass defaults -> recipe/config YAML -> --profile -> --set k=v
 
 Profile *after* YAML so a profile is a scene-class preset that a run file can
-start from, while `--set` stays the last word for a single experiment. Every
-layer goes through the same validated setter in :mod:`surfel.config.loader`, so
-a typo raises instead of being silently ignored -- the project has twice lost a
-run to an override that never took effect.
+start from, while ``--set`` stays the last word for a single experiment. A YAML
+may also name a profile via its own top-level ``profile:`` key; that profile is
+applied as a layer *beneath* the YAML's explicit keys (see
+:func:`surfel.config.loader.build_config`), so a recipe is self-contained.
+``--recipe`` and ``--config`` are the same layer and giving both is refused.
+Every layer goes through the same validated setter in
+:mod:`surfel.config.loader`, so a typo raises instead of being silently ignored
+-- the project has twice lost a run to an override that never took effect.
 
 **The resolved config is always written next to the run.** ``<out_dir>/config.yaml``
 plus ``<out_dir>/manifest.json`` record the profile, the overrides, the library
@@ -99,6 +115,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     src = p.add_argument_group("configuration sources (applied in this order)")
+    src.add_argument(
+        "--recipe",
+        metavar="NAME",
+        default=None,
+        help=(
+            "Named recipe shipped in surfel/config/configs/ (see --list-recipes). "
+            "PREFERRED over --profile/--set for anything reproducible: a recipe "
+            "pins every value a measured arm used, including those no profile "
+            "sets. An explicit path to a .yaml also works."
+        ),
+    )
+    src.add_argument(
+        "--list-recipes",
+        action="store_true",
+        help="Print the available recipes and exit.",
+    )
     src.add_argument(
         "--config",
         metavar="YAML",
@@ -229,7 +261,11 @@ def _default_out_dir(cfg: Config) -> str:
 
 
 def assemble_config(args: argparse.Namespace) -> Config:
-    """Layer defaults -> YAML -> profile -> shorthands -> ``--set``.
+    """Layer defaults -> recipe/YAML -> profile -> shorthands -> ``--set``.
+
+    ``--recipe`` and ``--config`` are the same layer (both name a YAML document);
+    giving both is refused rather than silently picking one, because the two
+    would differ in exactly the values the user is trying to pin down.
 
     The shorthands are folded into the override list rather than assigned
     directly: they must go through the same validated setter as everything else,
@@ -246,9 +282,20 @@ def assemble_config(args: argparse.Namespace) -> Config:
     if args.seed is not None:
         overrides.append(f"train.seed={args.seed}")
 
-    # --config then --profile: build_config applies YAML, then we overlay the
-    # profile, then the remaining overrides -- same order the docstring states.
-    cfg = build_config(yaml_path=args.config, overrides=overrides)
+    yaml_path = args.config
+    if getattr(args, "recipe", None) is not None:
+        if yaml_path is not None:
+            raise SystemExit(
+                "give --recipe or --config, not both: they are the same layer, "
+                "and whichever lost would silently drop the values it set."
+            )
+        from ..config.profiles import recipe_path
+
+        yaml_path = recipe_path(args.recipe)
+
+    # --config/--recipe then --profile: build_config applies YAML (including a
+    # `profile:` key inside it), then we overlay --profile, then the rest.
+    cfg = build_config(yaml_path=yaml_path, overrides=overrides)
 
     if args.profile is not None:
         apply_profile(cfg, args.profile)
@@ -533,6 +580,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.eval_only and (args.resume or args.dry_run):
         parser.error("--eval-only cannot be combined with --resume or --dry-run")
+
+    if getattr(args, "list_recipes", False):
+        from ..config.profiles import recipe_dir, recipe_names
+
+        names = recipe_names()
+        if not names:
+            print(f"no recipes found in {recipe_dir()}", file=sys.stderr)
+            return 1
+        print(f"recipes in {recipe_dir()}:")
+        for n in names:
+            print(f"  {n}")
+        return 0
 
     try:
         return run(args)

@@ -28,12 +28,17 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install pytest
+          # pytest-check is not optional here: the repo-root pytest.ini sets
+          # `addopts = -p pytest_check`, so a bare `pip install pytest` fails
+          # before collection ("Error importing plugin pytest_check").
+          # pytest-env supplies the `env` section of that same file.
+          pip install pytest pytest-check pytest-env
           pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           # surfel's own runtime deps, on top of the base install: OpenCV for
           # depth/image resampling, imageio for read_rgb, scipy for the
-          # footprint diagnostic's kNN, PIL for image-size probing.
-          pip install opencv-python-headless imageio scipy pillow
+          # footprint diagnostic's kNN, PIL for image-size probing, PyYAML for
+          # the recipe/config documents.
+          pip install opencv-python-headless imageio scipy pillow pyyaml
           # Same no-CUDA build the core tests use. gsplat must be importable
           # for the test modules to collect; kernels are never called because
           # test_end_to_end skips wholesale without a GPU (pytestmark at the
@@ -43,3 +48,18 @@ jobs:
 
       - name: Run surfel tests.
         run: pytest surfel/tests/ -v
+
+      - name: Check the shipped recipes parse
+        # A recipe that does not build is worse than no recipe: it is quoted as
+        # the reproduction command for a measured arm. This is cheap and needs
+        # no dataset.
+        run: |
+          python -c "
+          from surfel.config import build_config
+          from surfel.config.profiles import recipe_names, recipe_path
+          names = recipe_names()
+          assert names, 'no recipes shipped'
+          for n in names:
+              build_config(yaml_path=recipe_path(n))
+              print('ok', n)
+          "

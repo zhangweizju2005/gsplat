@@ -1,0 +1,117 @@
+# Garden 训练模式 2：SfM(COLMAP) pose + DGI(Scal3R depth) / 无 cameraopt
+# ---------------------------------------------------------------------------
+# 混合 gauge：位姿来自 COLMAP（参考系，原样使用），深度来自 Scal3R。
+# 初始云由 DGI 从这份深度反投影得到。位姿固定，不做光度优化。
+#
+# 这是全部实验里的上界臂：val PSNR 25.644 / SSIM 0.8165（doc13，1297x840，
+# 161 train / 24 val，3.46 M Gaussians）。
+# 对照：单 gauge 的 s3r_pose 基线只有 20.444 —— 5.2 dB 的差距全部来自位姿误差。
+#
+# ===========================================================================
+# ⚠ 这份 YAML 无法独立复现 25.644 —— 必须先跑预处理脚本
+# ===========================================================================
+# 混合 gauge 的构造**不能**用 data.parser=feedforward 完成。
+# 仓库文档 docs/GARDEN_EXPERIMENTS.zh.md §0.1 已明确写死：
+#   "不要经 parse_feedforward 复建本表：该 parser 假设 bundle 内深度与位姿同
+#    gauge，只把归一化因子乘到深度上，从不乘 Scal3R→COLMAP 的 sim.s。
+#    'Scal3R 深度 + COLMAP 位姿'的混合 gauge 输入经它处理后，DGI 点云会被压
+#    向相机 sim.s 倍（实测 kNN 间距 1.257e-3，正确构造为 7.0e-3，比值 5.57
+#    ≈ sim.s）——混合 gauge 必须走 §0.1 的显式构造。"
+#
+# 因此 25.644 只能由 repro_harden 路径产出：scripts/repro_garden_doc13.py
+#   build_scene(pose_source="colmap")   # 显式构造，五条规则逐条实现
+# 它返回 (Scene, meta) 并直接喂给 Trainer —— 不经过 parse_dataset，
+# 所以没有 YAML 能单独表达它。
+#
+# 下面这份 YAML 的用途是**记录参数**（供对照、复算、以及将来给
+# build_scene 补一条 CLI 入口时对照），不是可独立运行的复现单元。
+# 数据源请用预处理脚本产出的 bundle，并把 data.parser 改回 feedforward。
+#
+# ===========================================================================
+# §0.1 五条构造规则（本配置逐条对应，也是检查清单）
+# ===========================================================================
+# 规则 1  位姿是参考系，原样使用。绝不把 Scal3R→COLMAP 的 Sim(3) 乘到 COLMAP
+#         位姿上（那个错误臂：41% 画面无覆盖、12.29 dB）。
+# 规则 2  Scal3R 深度 × sim.s，随几何一起换算 gauge。
+# 规则 3  DGI 反投影用**深度网格自己的内参**（518x322，fx≈378.5）；
+#         渲染 K 用 COLMAP 内参按解码尺寸缩放。两者焦距差 10.4%，混用即 gauge 错。
+# 规则 4  渲染 K 来自 COLMAP 模型，与深度内参无关。
+# 规则 5  means_lr 以 means_per_spacing（kNN 间距/步）表述。
+# 归一化  s_norm = 1/trajectory_span（即包围盒对角线倒数），
+#         garden: 12.4458 → 0.080348。**不是** 1/camera_extent（0.2229，差 2.8×）。
+#         apply_to_depth=False（深度监督关闭，深度在 DGI 之后不再参与）。
+#
+# 三个常数是 per-Scal3R-run 的，换一次推理必须重测：
+#         sim.s、f_depth、Sim(3) 残差。
+#         本机该 run：sim.s=5.552626、f_depth=377.748、残差 0.509%；
+#         台账原始那一 run：5.130892 / 379.918 / 0.300%。
+#
+# 逐帧划分：161 train / 24 val。注意每条臂必须用同一划分，
+# 且 val 帧名与 train 无交集（parse 时会 assert）。
+# ---------------------------------------------------------------------------
+
+profile: aerial
+
+data:
+  # 用预处理脚本产出的混合 gauge bundle 时改回 feedforward。
+  # 留 colmap 是因为该模式的位姿参考系就是 COLMAP 模型本身。
+  parser: colmap
+  path: /media/aic/workspace1/Datasets/mipnerf360/garden
+  image_dirs: [images, rgb, images_2, images_4]
+
+  # DGI 从（已乘 sim.s 的）Scal3R 深度反投影。
+  init_points: depth
+  # 1.5e6 点，与 doc13 臂一致。
+  max_init_points: 1500000
+  # 目标 footprint 1.5 px：stride = round(1.5 × f_depth / f_render)
+  # = round(1.5 × 378.5 / 947.5) ≈ 1。写 1 与 doc13 臂一致（§0.1 的逐帧臂）。
+  dgi_stride: 1
+
+  # 161 train / 24 val 的准确表达：eval_ratio = 24/185 = 0.1297。
+  # （等价写法 test_every=8，两者都得到 24 val；统一用一种，避免混淆。）
+  split_mode: experiment
+  eval_ratio: 0.1297
+
+  # 深度监督关闭：§0.1 明写 apply_to_depth=False，深度只在 DGI 用一次。
+  depth:
+    enabled: false
+
+gauge:
+  # 纯缩放归一化。注意：doc13 臂用的是 s_norm = 1/trajectory_span，
+  # 而 aerial profile 的 depth_p99 是另一个约定（本机实测 span=0.81 vs 1.0）。
+  # 混合 gauge 上界臂按 §0.1 必须用 extent（trajectory_span）。
+  mode: normalize
+  scale_source: extent
+  # 深度监督已关闭，这里设 false 与 §0.1 的构造保持一致。
+  apply_to_depth: false
+
+train:
+  max_steps: 7000
+  eval_steps: [7000]
+  save_steps: [7000]
+
+  # doc13 臂的关键差异：decay_means=False。
+  # 仓库文档 §8 实测量化：decay_means=True 的代价是 -0.37 dB
+  #（25.272 vs 25.644），这也是"同一构造两台机器差 0.4 dB"的主因。
+  # 此处必须 false 才对得上 25.644。
+  lr:
+    means_per_spacing: 0.01
+    decay_means: false
+
+  spatial_lr_scale: 1.0
+  # 模式 2 的定义特征：位姿固定，无 cameraopt。
+  pose_opt: false
+
+loss:
+  dist_weight: 0.1
+  dist_start_iter: 3000
+  normal_weight: 0.05
+  normal_start_iter: 2000
+
+# ---------------------------------------------------------------------------
+# 复现命令（必须用 harness，不能用 CLI 直接跑本 YAML）
+# ---------------------------------------------------------------------------
+#   ~/.venv/3DGen/bin/python scripts/repro_garden_doc13.py --arm doc13
+#
+# 若将来给 build_scene 补一条 CLI 入口（把 Scene 直接交给 Trainer），
+# 本 YAML 的参数即可直接搬过去；在此之前它只是参数记录。

@@ -620,45 +620,35 @@ def test_bundle_path_refuses_image_dir_instead_of_ignoring_it(tmp_path: Path):
 def test_scal3r_patterns_cover_uppercase_extensions(tmp_path: Path):
     """Mip-NeRF 360 ships ``*.JPG``; Scal3R's default patterns are lowercase.
 
-    ``collect_image_paths`` globs the configured patterns from the config file,
-    and ``scal3r.run`` exposes no flag for them, so a folder of uppercase
+    Scal3R matches image patterns case-sensitively, so a folder of uppercase
     extensions failed with "No images found" while every file was present. The
-    wrapper generates a derived config that inherits the upstream one and adds
-    the extensions actually present -- Scal3R's source stays untouched.
+    backend takes the pattern list on the command line, so the wrapper derives
+    it from the directory instead of generating a config file.
     """
-    from surfel.data.feedforward_run import _derived_config_for_extensions
+    from surfel.data.feedforward_run import _image_patterns_for
 
     imgs = tmp_path / "images"
     imgs.mkdir()
     for i in range(3):
         _real_image(imgs / f"{i:03d}.JPG", size=(16, 12))
 
-    root = tmp_path / "fake_scal3r"
-    (root / "configs" / "models").mkdir(parents=True)
-    (root / "configs" / "models" / "scal3r.yaml").write_text("model: {}\n")
-
-    derived = _derived_config_for_extensions(root, imgs, tmp_path / "out")
-    assert derived is not None, "uppercase extensions were not detected"
-    text = derived.config_path.read_text(encoding="utf-8")
-    assert "*.JPG" in text
-    # Quoted, because a leading '*' is YAML alias syntax and would not parse.
-    assert "image_patterns: '" in text
+    patterns = _image_patterns_for(imgs).split(",")
+    assert "*.JPG" in patterns, f"uppercase extension missing from {patterns}"
+    assert "*.jpg" in patterns, "the lowercase default must be kept too"
 
 
 def test_scal3r_patterns_are_left_alone_for_lowercase_images(tmp_path: Path):
-    """The common case must not generate a config at all."""
-    from surfel.data.feedforward_run import _derived_config_for_extensions
+    """The common case must not emit a duplicate or a wildcard pattern."""
+    from surfel.data.feedforward_run import _image_patterns_for
 
     imgs = tmp_path / "images"
     imgs.mkdir()
     for i in range(2):
         _real_image(imgs / f"{i:03d}.jpg", size=(16, 12))
 
-    root = tmp_path / "fake_scal3r"
-    (root / "configs" / "models").mkdir(parents=True)
-    (root / "configs" / "models" / "scal3r.yaml").write_text("model: {}\n")
-
-    assert _derived_config_for_extensions(root, imgs, tmp_path / "out") is None
+    patterns = _image_patterns_for(imgs).split(",")
+    assert patterns == ["*.jpg"], patterns
+    assert "*.*" not in patterns, "a blanket wildcard would pull in sidecars"
 
 
 def test_render_sizes_use_width_first_on_both_parsers(tmp_path: Path):

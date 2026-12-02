@@ -1382,3 +1382,146 @@ def test_eval_only_reports_why_it_has_no_metrics(tmp_path: Path, capsys):
     payload = _json.loads(printed[start : printed.rfind("}") + 1])
     assert payload["metrics"] == {}
     assert "warning" in payload and "split_mode" in payload["warning"]
+
+
+# --------------------------------------------------------------------------
+# Pose-optimiser schedule knobs (GPU: they are exercised by real steps)
+# --------------------------------------------------------------------------
+def _pose_opt_fixture(tmp_path: Path, **train_kw):
+    """A tiny GPU fixture with cameraopt on, mirroring ``_resume_fixture``."""
+    from surfel.config.profiles import make_profile_config
+
+    root = tmp_path / "scene"
+    make_synthetic_colmap(root, n_frames=6, width=64, height=48)
+    cfg = make_profile_config("smoke")
+    cfg.data.path = str(root)
+    cfg.gauge.scale_source = "extent"
+    cfg.model.sh_degree = 0
+    cfg.train.max_steps = 8
+    cfg.train.eval_steps = []
+    cfg.train.save_steps = []
+    cfg.train.lr.decay_means = False
+    cfg.train.pose_opt = True
+    cfg.train.pose_opt_lr = 1e-3
+    cfg.train.pose_opt_lr_final = 1e-5
+    cfg.train.pose_opt_horizon = 4
+    for k, v in train_kw.items():
+        setattr(cfg.train, k, v)
+    cfg.train.out_dir = str(tmp_path / "out")
+    cfg.validate()
+    split, _ = parse_colmap(cfg)
+    return cfg, split
+
+
+def test_pose_lr_follows_the_absolute_horizon_during_training(tmp_path: Path):
+    """The scheduled LR must actually reach the optimiser, decaying on horizon.
+
+    Pins the whole chain: schema -> ``_pose_lr_step`` -> ``opt.param_groups``.
+    The bug this guards against is a schedule that is computed but never
+    written, which leaves the optimiser at its constant initial LR and silently
+    reproduces the arm (2.62 dB wander tax) the horizon exists to fix.
+    """
+    from surfel.train.trainer import Trainer
+
+    cfg, split = _pose_opt_fixture(tmp_path)
+    tr = Trainer(cfg, split, log_fn=None)
+    assert tr.pose_optimizers, "pose_opt=True produced no pose optimiser"
+
+    loader = torch.utils.data.DataLoader(
+        tr.trainset, batch_size=1, shuffle=False, collate_fn=collate, num_workers=0
+    )
+    seen = []
+    for i, batch in enumerate(loader):
+        if i >= 8:
+            break
+        tr.train_step(batch)
+        seen.append(tr.pose_optimizers[0].param_groups[0]["lr"])
+    tr.close()
+
+    # horizon=4: decays geometrically 1e-3 -> 1e-5 by step 4, holds after.
+    assert seen[0] == pytest.approx(1e-3, rel=1e-6)
+    assert seen[4] == pytest.approx(1e-5, rel=1e-3)
+    assert seen[-1] == pytest.approx(1e-5, rel=1e-3)
+    assert seen[0] > seen[2] > seen[4], "lr did not decay monotonically"
+
+
+def test_pose_accumulation_defers_the_step_and_keeps_the_gradient(tmp_path: Path):
+    """``pose_opt_accum=4`` must step every 4th iteration, not every iteration.
+
+    The delta staying exactly zero across the first three steps is the
+    observable: a step that fired early would move it, and a zeroed gradient
+    would make the fourth step behave like a single-frame update.
+    """
+    from surfel.train.trainer import Trainer
+
+    cfg, split = _pose_opt_fixture(tmp_path, pose_opt_accum=4)
+    tr = Trainer(cfg, split, log_fn=None)
+    assert tr.pose_accum == 4
+
+    loader = torch.utils.data.DataLoader(
+        tr.trainset, batch_size=1, shuffle=False, collate_fn=collate, num_workers=0
+    )
+    zeros_after = []
+    for i, batch in enumerate(loader):
+        if i >= 4:
+            break
+        tr.train_step(batch)
+        d = tr.pose_module.deltas.detach()
+        zeros_after.append(bool(torch.all(d == 0)))
+    tr.close()
+
+    assert zeros_after[:3] == [True, True, True], (
+        "the pose optimiser stepped before its accumulation window filled"
+    )
+
+
+def test_checkpoint_round_trips_pose_deltas(tmp_path: Path):
+    """Pose deltas must survive save/load, or transplant eval is impossible.
+
+    ``--eval-only`` reads a checkpoint and nothing else. Before deltas were
+    stored, the only valid cameraopt protocol (val@transplant) could be run from
+    inside the training process, so the CLI reported val@raw -- the artifact
+    that once made cameraopt look monotonically negative.
+    """
+    from surfel.train.trainer import Trainer
+
+    cfg, split = _pose_opt_fixture(tmp_path)
+    tr = Trainer(cfg, split, log_fn=None)
+    loader = torch.utils.data.DataLoader(
+        tr.trainset, batch_size=1, shuffle=False, collate_fn=collate, num_workers=0
+    )
+    for i, batch in enumerate(loader):
+        if i >= 3:
+            break
+        tr.train_step(batch)
+    with torch.no_grad():
+        tr.pose_module.deltas.add_(0.05)
+    expected = tr.pose_module.deltas.detach().clone()
+    path = tr.save(tmp_path / "ck.pt")
+    tr.close()
+
+    cfg2, split2 = _pose_opt_fixture(tmp_path / "restore")
+    tr2 = Trainer(cfg2, split2, log_fn=None)
+    tr2.load(path)
+    got = tr2.pose_module.deltas.detach()
+    tr2.close()
+    assert torch.allclose(got, expected), "pose deltas did not round-trip"
+
+
+def test_eval_without_pose_opt_refuses_a_checkpoint_that_has_deltas(tmp_path: Path):
+    """Dropping deltas silently would evaluate the uncorrected poses."""
+    from surfel.train.trainer import Trainer
+
+    cfg, split = _pose_opt_fixture(tmp_path)
+    tr = Trainer(cfg, split, log_fn=None)
+    with torch.no_grad():
+        tr.pose_module.deltas.add_(0.05)
+    path = tr.save(tmp_path / "ck.pt")
+    tr.close()
+
+    cfg2, split2 = _pose_opt_fixture(tmp_path / "restore")
+    cfg2.train.pose_opt = False
+    tr2 = Trainer(cfg2, split2, log_fn=None)
+    with pytest.raises(RuntimeError, match="pose deltas"):
+        tr2.load(path)
+    tr2.close()

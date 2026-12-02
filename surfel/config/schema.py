@@ -560,12 +560,58 @@ class TrainConfig:
     eval_steps: List[int] = field(default_factory=lambda: [7000])
     save_steps: List[int] = field(default_factory=lambda: [7000])
 
-    #: Photometric pose refinement. Implemented but OFF: the project has
-    #: measured it negative in five arms across two gauges (-1.2 to -2.3 dB),
-    #: and every city-scale pipeline in the literature runs BA before training
-    #: instead of during it. Enable only to reproduce that comparison.
+    #: Photometric pose refinement, off by default.
+    #:
+    #: The record is gauge-dependent and the default must not hide that:
+    #: on the *mixed*-gauge benches it measured negative in five arms (-1.2 to
+    #: -2.3 dB), while on the single-gauge Scal3R bench it is positive
+    #: (20.444 -> ~21.4 dB) **only** with the three knobs below set as measured.
+    #: It stays off because a wrong benchmark hides behind the default.
     pose_opt: bool = False
     pose_opt_lr: float = 1e-5
+
+    #: Endpoint of the geometric decay applied to :attr:`pose_opt_lr`.
+    #:
+    #: ``None`` disables the schedule (constant LR). When set, the LR decays
+    #: geometrically from ``pose_opt_lr`` to this value over
+    #: :attr:`pose_opt_horizon` steps and then holds.
+    #:
+    #: A constant LR is what the archived cameraopt arms used, and the pose keeps
+    #: drifting under it: the measured "wander tax" on a perfect-pose bench was
+    #: 2.62 dB. Decaying to 1e-5 cut that to 0.47 dB -- the drift happens in the
+    #: tail, where a constant LR keeps re-walking away from the optimum.
+    pose_opt_lr_final: Optional[float] = 1e-5
+
+    #: Absolute step count over which :attr:`pose_opt_lr` decays to
+    #: :attr:`pose_opt_lr_final`; the LR holds afterwards.
+    #:
+    #: Deliberately an **absolute** number, not a fraction of ``train.max_steps``.
+    #: Stretching a 100x decay across the whole budget parks the LR in the churn
+    #: band (2e-5..5e-5) for tens of thousands of steps. Measured at 30k: that
+    #: regressed to constant-LR dynamics (net/path 0.194 -> 0.059, train@corr
+    #: 25.5 -> 28.1 while the GT residual got *worse*) and val did not improve.
+    #: Holding a 7k horizon at 30k preserved the good dynamics (GT residual
+    #: 2.05e-3, rotation 0.131 deg). nerfstudio's pose optimizer has the same
+    #: fixed-horizon shape (~5000 steps).
+    pose_opt_horizon: int = 7000
+
+    #: Accumulate pose gradients for this many steps before each optimiser step.
+    #:
+    #: With ``batch_size=1`` the pose sees one frame's gradient per step, so a
+    #: useful lr oscillates rather than converging (measured net/path 0.081 at a
+    #: constant 5e-5, worsening as lr rises). Accumulating 25 frames took
+    #: net/path to 0.40 and the wander tax from 2.62 to 0.65 dB on its own. It is
+    #: also why lr can be 20x the constant-LR value: the effective per-frame rate
+    #: is ``lr / accum``.
+    pose_opt_accum: int = 1
+
+    #: Adam ``weight_decay`` on the pose deltas (not an L2 loss term).
+    #:
+    #: Kept because it is in the measured recipe, but a dedicated arm found
+    #: ``reg=0`` indistinguishable (net/path 0.080, residual 1.74e-3 unchanged),
+    #: so it is not load-bearing. Adam normalises gradient magnitude, so a tiny
+    #: reg still pulls the delta back at ~lr scale on steps where no photometric
+    #: gradient competes.
     pose_opt_reg: float = 1e-6
 
     #: Appearance: per-image exposure affine. Aerial blocks are flown under
@@ -594,6 +640,32 @@ class TrainConfig:
             raise ValueError("train.batch_size must be >= 1")
         if self.pose_opt and self.spatial_lr_scale <= 0:
             raise ValueError("pose_opt requires a positive spatial_lr_scale")
+        if self.pose_opt:
+            if self.pose_opt_lr <= 0:
+                raise ValueError(
+                    f"train.pose_opt_lr must be positive, got {self.pose_opt_lr}"
+                )
+            if self.pose_opt_accum < 1:
+                raise ValueError(
+                    f"train.pose_opt_accum must be >= 1, got {self.pose_opt_accum}"
+                )
+            if self.pose_opt_horizon <= 0:
+                raise ValueError(
+                    f"train.pose_opt_horizon must be positive, got {self.pose_opt_horizon}"
+                )
+            if self.pose_opt_lr_final is not None:
+                if self.pose_opt_lr_final <= 0:
+                    raise ValueError(
+                        "train.pose_opt_lr_final must be positive (use None to "
+                        f"disable the schedule), got {self.pose_opt_lr_final}"
+                    )
+                if self.pose_opt_lr_final > self.pose_opt_lr:
+                    raise ValueError(
+                        "train.pose_opt_lr_final must not exceed pose_opt_lr; the "
+                        f"schedule only decays (got {self.pose_opt_lr_final} > "
+                        f"{self.pose_opt_lr}). A rising pose LR was measured to "
+                        "overshoot: the 2e-4 arm ended worse than its own start."
+                    )
         if self.lr.means_per_spacing is not None:
             if self.lr.means_per_spacing <= 0:
                 raise ValueError(

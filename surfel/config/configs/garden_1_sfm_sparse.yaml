@@ -1,0 +1,58 @@
+# Garden 训练模式 1：SfM pose + sparse points
+# ---------------------------------------------------------------------------
+# 唯一"纯 SfM"基线：位姿来自 COLMAP，初始云来自 COLMAP 稀疏 points3D。
+# 没有深度参与，因此 DGI 不运行、depth 分支关闭，gauge 只能用 extent。
+#
+# 实测基线（本仓库 /tmp/garden_full/train_sfm，2026-11-27）：
+#   render 1297x840, 185 train / 0 val, 138,766 个初始点, s_norm=0.080348
+#   注意 factor=4 在 images_4 上不产生任何降采样（文件本身已解码为 1297x840），
+#   等价于 factor=1。保留 factor: 4 只为与历史 argv 逐字对应。
+#
+# 用法：
+#   python -m surfel.train.run --config surfel/config/configs/garden_1_sfm_sparse.yaml
+# ---------------------------------------------------------------------------
+
+profile: aerial
+
+data:
+  parser: colmap
+  path: /media/aic/workspace1/Datasets/mipnerf360/garden
+  image_dirs: [images, rgb, images_2, images_4]
+
+  # 稀疏点云来自 COLMAP points3D —— 模式 1 的定义特征。
+  init_points: sparse
+
+  # 该副本只有 images_4，解码即 1297x840；4 不会二次降采样。
+  # 换用完整分辨率数据时要把它改回 1，否则 `_verify_grid` 会在启动时报错
+  # （这是项目里最贵的一类 bug 的守卫）。
+  factor: 4
+
+  # 无深度：DGI 与深度监督都不启用。
+  depth:
+    enabled: false
+
+gauge:
+  # 没有深度分布，depth_p99 无输入可用，只能按轨迹跨度归一。
+  # 选 depth_p99 能通过 build_config（配置校验不碰数据），
+  # 但会在 parse_dataset 的 derive_scale 里抛 ValueError：
+  #   "gauge.scale_source='depth_p99' needs supervised depth to compute the
+  #    quantile; pass depths, or use 'extent'"   —— 已实测。
+  mode: normalize
+  scale_source: extent
+
+train:
+  max_steps: 7000
+  eval_steps: [7000]
+  save_steps: [7000]
+  lr:
+    means_per_spacing: 0.01
+    decay_means: true
+  spatial_lr_scale: 1.0
+  # 模式 1 位姿固定：COLMAP 位姿即参考系，不接受光度修正。
+  pose_opt: false
+
+loss:
+  dist_weight: 0.1
+  dist_start_iter: 3000
+  normal_weight: 0.05
+  normal_start_iter: 2000

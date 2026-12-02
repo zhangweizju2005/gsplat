@@ -138,6 +138,62 @@ def find_scal3r_repo(explicit: Optional[str] = None) -> Path:
     )
 
 
+def _scal3r_production_flags(
+    block_size: int | None,
+    overlap_size: int | None,
+    pgo_workers: int | None,
+    max_align_points_per_frame: int | None,
+    state_device: str | None,
+    state_dtype: str | None,
+    streaming_state: bool | None,
+    use_amp: bool,
+    save_depth: bool | None,
+    save_xyz: bool | None,
+) -> List[str]:
+    """Translate this wrapper's options into backend flags.
+
+    Every knob is ``None`` = leave Scal3R's own default alone, so the wrapper
+    never silently changes upstream behaviour.
+
+    Why ``state_device``/``state_dtype`` matter
+    -------------------------------------------
+    Scal3R's aggregator and DPT decoder keep one state per block alive across the
+    whole nested ``layer x block`` loop, so all block states are resident at
+    once. Upstream stages them on the host, which runs past the RAM limit on a
+    long sequence (measured: the kernel OOM-killed the process at ~60 GB RSS on
+    1678 frames). ``--state_device cuda --state_dtype bf16`` keeps that state in
+    VRAM at half precision: measured 1.68x faster and +0.03pp ATE on 900 frames,
+    because it removes the per-layer host round trip that
+    ``--streaming_state 1`` instead forces through the disk (which on a large-VRAM
+    card was 35% SLOWER with no VRAM saving, and wrote 134 GB of offload state).
+
+    ``--test_use_amp`` is a ``store_true`` upstream, so the bare flag is the
+    switch -- never ``--test_use_amp 1``.
+    """
+    flags: List[str] = []
+    if block_size is not None and block_size > 0:
+        flags += ["--block_size", str(block_size)]
+    if overlap_size is not None and overlap_size > 0:
+        flags += ["--overlap_size", str(overlap_size)]
+    if pgo_workers is not None and pgo_workers >= 0:
+        flags += ["--pgo_workers", str(pgo_workers)]
+    if max_align_points_per_frame is not None and max_align_points_per_frame > 0:
+        flags += ["--max_align_points_per_frame", str(max_align_points_per_frame)]
+    if state_device:
+        flags += ["--state_device", state_device]
+    if state_dtype:
+        flags += ["--state_dtype", state_dtype]
+    if streaming_state is not None:
+        flags += ["--streaming_state", "1" if streaming_state else "0"]
+    if use_amp:
+        flags += ["--test_use_amp"]
+    if save_depth is not None:
+        flags += ["--save_dpt", "1" if save_depth else "0"]
+    if save_xyz is not None:
+        flags += ["--save_xyz", "1" if save_xyz else "0"]
+    return flags
+
+
 def run_scal3r(
     images_dir: str | Path,
     out_dir: str | Path,
@@ -145,18 +201,35 @@ def run_scal3r(
     scal3r_root: Optional[str] = None,
     python_exe: Optional[str] = None,
     depth_format: str = "exr",
+    block_size: Optional[int] = None,
+    overlap_size: Optional[int] = None,
+    pgo_workers: Optional[int] = None,
+    max_align_points_per_frame: Optional[int] = None,
+    state_device: Optional[str] = None,
+    state_dtype: Optional[str] = None,
+    streaming_state: Optional[bool] = None,
+    use_amp: bool = False,
+    save_depth: Optional[bool] = None,
+    save_xyz: Optional[bool] = None,
     extra_args: Sequence[str] = (),
     dry_run: bool = False,
 ) -> Path:
     """Run Scal3R on a folder of images, returning the run directory.
 
-    Scal3R is invoked as a subprocess so this wrapper never imports it: its
-    package expects to run as ``python -m scal3r.run`` with its own repo root on
-    ``sys.path``, and importing it from another process risks pulling its
-    dependency pins into the training environment.
+    Invokes ``scal3r.pipelines.backend`` rather than ``scal3r.run``. The
+    ``run`` entry point builds an ``InferenceRequest`` dataclass and forwards
+    only the fields declared on it, so a knob that exists in the backend (e.g.
+    ``--state_device``, which is what keeps a long sequence out of host RAM)
+    cannot be reached through it at all. The backend is also the layer that
+    owns the parsers, so ``--image_patterns`` is available directly and the
+    generated-config workaround for case-sensitive extensions is unnecessary.
 
-    The only thing adjusted is the child environment's
-    ``OPENCV_IO_ENABLE_OPENEXR``, which is how OpenCV's EXR codec is enabled.
+    Scal3R runs as a subprocess so this wrapper never imports it: its package
+    expects its own repo root on ``sys.path``, and importing it here would pull
+    its dependency pins into the training environment.
+
+    The only environment adjustment is ``OPENCV_IO_ENABLE_OPENEXR``, which must
+    be set *before* the child imports ``cv2`` or the EXR codec is unavailable.
     """
     root = find_scal3r_repo(scal3r_root)
     exe = python_exe or sys.executable
@@ -180,120 +253,74 @@ def run_scal3r(
             "not), or re-run with --depth-format npy."
         )
 
+    run_dir = out / "scal3r"
     cmd = [
         exe,
         "-m",
-        "scal3r.run",
-        "--input_dir",
-        str(images),
-        "--output_dir",
-        str(out / "scal3r"),
-        "--tag",
-        out.name,
+        "scal3r.pipelines.backend",
+        "--input_dir", str(images),
+        "--result_dir", str(run_dir),
+        "--config", str(root / "configs" / "models" / "scal3r.yaml"),
     ]
 
-    # Scal3R globs images with shell patterns from its config's
-    # ``data.image_patterns``, and ``scal3r.run`` exposes no flag for it. Those
-    # patterns are case-sensitive, so a folder of ``*.JPG`` (Mip-NeRF 360 ships
-    # exactly that) fails with "No images found" while every file is present.
-    # Rather than modify Scal3R, a derived config that inherits the original and
-    # overrides that one key is generated when -- and only when -- the folder's
-    # extensions are not covered by the configured patterns.
-    derived = _derived_config_for_extensions(root, images, out)
-    if derived is not None:
-        cmd.extend(["--config", str(derived.config_path)])
-        print(f"scal3r config: {derived.note}")
+    # Scal3R's default patterns are case-sensitive, so a folder of ``*.JPG``
+    # (what Mip-NeRF 360 ships) fails with "No images found" while every file is
+    # present. The backend takes the pattern list on the command line, so widen
+    # it to the extensions actually present instead of generating a config.
+    patterns = _image_patterns_for(images)
+    cmd.extend(["--image_patterns", patterns])
+
+    cmd.extend(_scal3r_production_flags(block_size, overlap_size, pgo_workers,
+                                        max_align_points_per_frame,
+                                        state_device, state_dtype,
+                                        streaming_state, use_amp,
+                                        save_depth, save_xyz))
 
     cmd.extend(extra_args)
 
     if dry_run:
         print("would run:", " ".join(cmd))
         print("env: OPENCV_IO_ENABLE_OPENEXR=1" if enable_exr else "env: (exr disabled)")
-        return out / "scal3r"
+        return run_dir
 
     proc = subprocess.run(cmd, cwd=str(root), env=_child_env(enable_exr))
     if proc.returncode != 0:
         raise RuntimeError(
             f"Scal3R exited with {proc.returncode}. Its own diagnostics are "
-            "above; this wrapper adds no flags of its own beyond --output_dir "
-            "and, when the image extensions require it, a derived --config."
+            "above; this wrapper adds no flags of its own beyond the result "
+            "directory and the image patterns."
         )
-    return out / "scal3r"
+    return run_dir
 
 
-#: The patterns Scal3R's own configs use by default. Anything else has to be
-#: added, and the default set is case-sensitive.
-_SCAL3R_DEFAULT_PATTERNS = "*.png,*.jpg,*.jpeg,*.bmp"
-
+#: Extensions the image scanner will look for. Scal3R's own default list is
+#: case-sensitive, which is why a folder of ``*.JPG`` needs an explicit pattern.
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
 
-@dataclass
-class _DerivedConfig:
-    config_path: Path
-    note: str
+def _image_patterns_for(images: Path) -> str:
+    """Comma-separated glob patterns covering the extensions actually present.
 
+    Scal3R matches case-sensitively, so the default ``*.png,*.jpg,...`` misses a
+    Mip-NeRF 360 folder of ``*.JPG`` and the run fails with "No images found"
+    while every file is there. Deriving the list from the directory keeps the
+    defaults and adds only what is needed -- narrower than a blanket ``*.*``,
+    which would pull in sidecar files.
 
-def _derived_config_for_extensions(
-    root: Path, images: Path, out: Path
-) -> Optional["_DerivedConfig"]:
-    """Return a config that widens ``data.image_patterns`` if the folder needs it.
-
-    Returns ``None`` when every image in ``images`` is already matched by the
-    default patterns -- i.e. the common case adds nothing and stays on the
-    upstream config.
+    Both the lowercase default and the exact-cased form are emitted, so a mixed
+    folder works whichever convention the predictor's glob honours. A purely
+    lowercase folder gets just its own pattern -- no redundant entry.
     """
-    from collections import Counter
-
-    found = [
-        p for p in images.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
-    ]
+    found = [p.suffix for p in images.iterdir()
+             if p.is_file() and p.suffix.lower() in _IMAGE_EXTS]
     if not found:
         raise FileNotFoundError(f"no images found in {images}")
-
-    # ``_SCAL3R_DEFAULT_PATTERNS`` holds glob *patterns* ("*.jpg"), while
-    # ``p.suffix`` is ".jpg", so compare on the extension form. Comparing the
-    # two directly made every extension look uncovered and generated a derived
-    # config for folders whose images the defaults already matched.
-    defaults = {p.strip() for p in _SCAL3R_DEFAULT_PATTERNS.split(",") if p.strip()}
-    covered_exts = {pat.lstrip("*") for pat in defaults}
-    uncovered = sorted({p.suffix for p in found} - covered_exts)
-    if not uncovered:
-        return None
-
-    # Build patterns that cover what is actually there. Keeping the defaults and
-    # adding the exact extensions found is narrower than a blanket "*.*", which
-    # would pull in sidecar files.
-    patterns = sorted(defaults | {f"*{ext}" for ext in uncovered})
-    counts = Counter(p.suffix for p in found)
-    listing = ", ".join(f"{ext} x{n}" for ext, n in sorted(counts.items()))
-
-    # Inherit the upstream config rather than copying it, so every value stays
-    # Scal3R's own and a future upstream default is picked up automatically.
-    rel_base = os.path.relpath(
-        (root / "configs" / "models" / "scal3r.yaml").resolve(),
-        (out / "scal3r_config").resolve(),
-    )
-    cfg_dir = out / "scal3r_config"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    cfg_path = cfg_dir / "scal3r_image_patterns.yaml"
-    cfg_path.write_text(
-        "# Generated by surfel.data.feedforward_run: Scal3R's default "
-        "image_patterns are case-sensitive and this folder holds "
-        f"{listing}.\n"
-        "# Inherits the upstream config and overrides only data.image_patterns, "
-        "so Scal3R's source is left untouched.\n"
-        f"configs:\n  - {rel_base}\n"
-        "data:\n"
-        # Quoted: a leading ``*`` is YAML alias syntax, so an unquoted
-        # ``*.png,...`` value fails to scan.
-        f"  image_patterns: '{','.join(patterns)}'\n",
-        encoding="utf-8",
-    )
-    return _DerivedConfig(
-        config_path=cfg_path,
-        note=f"added patterns {','.join(patterns)} for {listing}",
-    )
+    patterns: set[str] = set()
+    for ext in found:
+        patterns.add(f"*{ext.lower()}")
+        if ext != ext.lower():
+            patterns.add(f"*{ext}")
+    return ",".join(sorted(patterns))
 
 
 # --------------------------------------------------------------------------
@@ -441,6 +468,44 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Convert an existing run's depths before exporting.",
     )
     p.add_argument("--dry-run", action="store_true")
+    # ---- Scal3R runtime knobs (None = upstream default; see _scal3r_production_flags)
+    g = p.add_argument_group(
+        "scal3r runtime",
+        "Forwarded to scal3r.run. Defaults are upstream's: nothing here is "
+        "changed unless you set it.",
+    )
+    g.add_argument("--block-size", type=int, default=None,
+                   help="Frames per block. Must match the scene's row length; "
+                        "60 suits a ~56-58-frame scan row.")
+    g.add_argument("--overlap-size", type=int, default=None,
+                   help="Frames shared by adjacent blocks. Keep it >=30%% of "
+                        "block_size: chained PGO alignment fails below that.")
+    g.add_argument("--pgo-workers", type=int, default=None,
+                   help="Workers for adjacent-block alignment.")
+    g.add_argument("--max-align-points-per-frame", type=int, default=None,
+                   help="Cap on per-overlap-frame points used for PGO.")
+    g.add_argument("--state-device", default=None,
+                   help="Where aggregator/DPT state lives between layers "
+                        "(e.g. 'cuda'). Upstream stages it on the CPU, which "
+                        "OOMs the host on long sequences.")
+    g.add_argument("--state-dtype", default=None,
+                   help="Narrow the staged state (e.g. 'bf16') to fit VRAM.")
+    g.add_argument("--streaming-state", dest="streaming_state",
+                   action="store_true", default=None,
+                   help="Stream state through disk instead of RAM/VRAM. Fallback "
+                        "only: measured 35%% slower with no VRAM saving.")
+    g.add_argument("--no-streaming-state", dest="streaming_state",
+                   action="store_false", help="Force streaming off.")
+    g.add_argument("--amp", dest="use_amp", action="store_true",
+                   help="bf16 autocast during inference.")
+    g.add_argument("--save-depth", dest="save_depth", action="store_true",
+                   default=None, help="Write per-frame depth maps.")
+    g.add_argument("--no-save-depth", dest="save_depth", action="store_false",
+                   help="Skip depth writing (saves disk; DGI needs them).")
+    g.add_argument("--save-xyz", dest="save_xyz", action="store_true",
+                   default=None, help="Write per-block point clouds.")
+    g.add_argument("--no-save-xyz", dest="save_xyz", action="store_false",
+                   help="Skip point-cloud writing.")
     p.add_argument(
         "--extra",
         nargs=argparse.REMAINDER,
@@ -450,23 +515,32 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _scal3r_kwargs(args) -> dict:
+    """The Scal3R knobs shared by the dry-run and the real invocation."""
+    return dict(
+        scal3r_root=args.scal3r_root, python_exe=args.python,
+        depth_format=args.depth_format,
+        block_size=args.block_size, overlap_size=args.overlap_size,
+        pgo_workers=args.pgo_workers,
+        max_align_points_per_frame=args.max_align_points_per_frame,
+        state_device=args.state_device, state_dtype=args.state_dtype,
+        streaming_state=args.streaming_state, use_amp=args.use_amp,
+        save_depth=args.save_depth, save_xyz=args.save_xyz,
+        extra_args=args.extra,
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
     if args.dry_run and args.method != "export-only":
-        run_scal3r(
-            args.images, out, scal3r_root=args.scal3r_root, python_exe=args.python,
-            depth_format=args.depth_format, extra_args=args.extra, dry_run=True,
-        )
+        run_scal3r(args.images, out, dry_run=True, **_scal3r_kwargs(args))
         return 0
 
     if args.method == "scal3r":
-        run_dir = run_scal3r(
-            args.images, out, scal3r_root=args.scal3r_root, python_exe=args.python,
-            depth_format=args.depth_format, extra_args=args.extra,
-        )
+        run_dir = run_scal3r(args.images, out, **_scal3r_kwargs(args))
         if args.convert_depths:
             n = convert_depths(run_dir / "depths", args.convert_depths)
             print(f"converted {n} depth map(s) to .{args.convert_depths}")

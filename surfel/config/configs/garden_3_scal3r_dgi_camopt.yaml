@@ -1,0 +1,101 @@
+# Garden 训练模式 3：Scal3R pose + DGI(Scal3R depth) + cameraopt
+# ---------------------------------------------------------------------------
+# 单 gauge 自洽：位姿与深度都来自同一份 Scal3R 推理，二者天然同源，
+# 不需要 Sim(3) 桥。这是"真实管线场景"（real bench），
+# 初始位姿对 GT 的实测误差 0.39% span / 0.38°。
+#
+# 实测基线（s3r_pose，frozen，7k）：val PSNR 20.444 / SSIM 0.4045。
+# 对照上界（模式 2 的 doc13）：25.644。差距 5.2 dB 全部来自位姿误差本身。
+#
+# 本配方是**定稿配置**（台账 §12.1）的完整表达：四个旋钮全部就位。
+#
+# 用法（配方是首选入口，不要用 --profile + 一串 --set 拼）：
+#   python -m surfel.train.run --recipe garden_3_scal3r_dgi_camopt
+# ---------------------------------------------------------------------------
+
+profile: aerial
+
+data:
+  parser: feedforward
+  # Scal3R 原始导出（同 gauge，未乘任何 Sim(3)）。
+  # 若你只有 /tmp/garden_full/ff/scal3r 的 intri/extri，
+  # 先用 feedforward.export_scal3r 转成 bundle。
+  path: /tmp/garden_full/ff/bundle
+
+  init_points: depth
+  dgi_stride: 4
+  max_init_points: 1500000
+
+  # 161 train / 24 val（test_every=8，已核对 185 帧的实际划分）。
+  # 模式 3 必须用 experiment 才能有 val 口径可报。
+  # 注意：用 reconstruction 时 n_val=0，报出的"val"其实是 train 拟合度。
+  split_mode: experiment
+  test_every: 8
+
+  depth:
+    # 本轮实验全程关闭 GT depth 监督（纯 RGB）。
+    enabled: false
+
+gauge:
+  # 单 gauge、深度与位姿同源。归一化沿用 aerial profile 的 depth_p99：
+  # 本模式（s3r_pose 基线 / real bench）不是 §0.1 的混合 gauge 构造，
+  # 不要求 extent 归一。若要与模式 2 的 25.644 逐字对照，把这里改成
+  # scale_source: extent 并同样 apply_to_depth: false —— 但那会改变
+  # 本臂的既有基线，需两边同时重跑才可比。
+  mode: normalize
+  scale_source: depth_p99
+  apply_to_depth: true
+
+train:
+  max_steps: 7000
+  eval_steps: [7000]
+  save_steps: [7000]
+
+  # ---- cameraopt：台账 §12.1 定稿配置 ----
+  pose_opt: true
+  # 起点 lr。×√batch 由 trainer 施加（batch=1 时即 1e-3）。
+  pose_opt_lr: 1.0e-3
+  # 指数衰减终点。20× 的 lr 提高正是为了补偿下面 25 步累积带来的修正变慢。
+  pose_opt_lr_final: 1.0e-5
+  # 衰减地平线 = **绝对** 7000 步，不随 max_steps 拉伸。
+  # 这是 v1 那个调度-预算耦合 bug 的修正：摊满 30k 会让 lr 在 5k–20k
+  # 长期停在 2e-5..5e-5 的游走区，震荡回归、train 过拟合而 val 不涨。
+  # 到 7000 步后保持 1e-5 不变。
+  pose_opt_horizon: 7000
+  # 位姿梯度累积 25 步才 step 一次（B=1 时单帧梯度会让 lr 震荡）。
+  # 实测：n/p 0.081 -> 0.401，游走税 2.62 -> 0.65 dB。
+  pose_opt_accum: 25
+  # Adam weight_decay，非 L2 罚。W1 实测 reg=0 与 1e-6 无差别（非关键）。
+  pose_opt_reg: 1.0e-6
+
+  lr:
+    means_per_spacing: 0.01
+    decay_means: true
+  spatial_lr_scale: 1.0
+
+loss:
+  dist_weight: 0.1
+  dist_start_iter: 3000
+  normal_weight: 0.05
+  normal_start_iter: 2000
+
+# ---------------------------------------------------------------------------
+# 读数提醒（这些数字决定了不能只看 val）
+# ---------------------------------------------------------------------------
+# 定稿配置的收益**不是 val**，而是训练动力学：
+#   train@corr +5.0 dB、rot 0.131°（历史最优）、游走税 2.62 -> 0.47 dB。
+# 所有 30k 臂的 val 都聚在 21.17–21.45，差异在噪声带内 —— 不要用 val 排序。
+# 位姿通道在 ~21.4±0.1 dB 触顶：val 天花板由残差位姿误差（~2e-3 ≈ 2px）决定，
+# 不由几何质量或训练长度决定。
+#
+# 评估口径：只能报 val@transplant —— 把最近邻训练帧的 delta 右乘到 val 帧。
+# val@raw 一律无效（历史上"CameraOpt 有害"就是该口径的伪影：
+# 同一批 delta 下 val@raw 19.700 vs val@tr 21.229，差 1.53 dB）。
+# 当前 checkpoint 已存 pose_deltas，--eval-only 可据此做移植评估。
+#
+# 混合 gauge（模式 2）下另有两个陷阱：
+#   1. 深度监督会变成强锚定：位姿 delta 改变相机 z 而监督深度固定，
+#      深度项直接反对位姿移动。混合 gauge + 深度监督下不要指望 pose opt。
+#   2. 云形态决定均衡：DGI 云由「深度 × 估计位姿」反投影一次后固定，
+#      残差平台对 lr/reg/schedule 完全免疫。修云（在修正位姿上重建）
+#      比修位姿有效 10 倍（+0.10 dB vs 0.00）。

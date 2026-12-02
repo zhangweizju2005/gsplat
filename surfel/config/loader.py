@@ -196,14 +196,29 @@ def build_config(
         overrides: ``key.path=value`` strings, applied after the YAML.
         base: Optional starting config (used for profile composition).
 
-    Returns a fully resolved, validated ``Config``. Raises on any unknown key,
-    so a mistyped override cannot silently leave the default in place.
+    Returns a fully resolved, validated :class:`Config`. Raises on any unknown
+    key, so a mistyped override cannot silently leave the default in place.
+
+    A YAML may name a profile via its top-level ``profile:`` key. That name is
+    **applied as a layer**, not merely recorded: the profile's overrides are
+    laid down first and the YAML's own keys then win on top. Before this, a
+    recipe that said ``profile: aerial`` got the profile's *name* in the
+    manifest while every actual value came from the dataclass defaults --
+    ``density.grow_scale3d`` stayed at the default 0.01 instead of aerial's
+    0.003 and ``loss.dist_weight`` at 0.0 instead of 0.1, so a "recipe" could
+    silently train a different configuration than it described.
     """
     cfg = base if base is not None else Config()
 
     if yaml_path is not None:
         data = load_yaml(yaml_path)
-        # "profile" is a plain string field, handled by the same path.
+        # Resolve ``profile:`` before the rest of the document, so the YAML's
+        # explicit keys override the profile rather than the reverse.
+        profile_name = data.pop("profile", None)
+        if profile_name:
+            from .profiles import apply_profile
+
+            apply_profile(cfg, str(profile_name))
         _merge_dict(cfg, data)
 
     for item in overrides:
