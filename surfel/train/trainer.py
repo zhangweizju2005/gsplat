@@ -27,6 +27,7 @@ Everything scene-dependent is derived, not configured by hand:
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
@@ -731,11 +732,48 @@ class Trainer:
                 "n_val": len(self.valset) if self.valset else 0,
                 "resolution": f"{self.width}x{self.height}",
                 "eval_on_train": self.valset is None,
+                # The LRs in this payload carry sqrt(batch) scaling, so a resume
+                # at a different batch size has to know what produced them.
+                "batch_size": int(self.cfg.train.batch_size),
             },
         }
-        torch.save(payload, path)
+        path = atomic_save(payload, path)
         self._emit(f"saved {path}")
         return path
+
+    def _restore_lrs_for_batch(self, payload: Dict[str, Any]) -> None:
+        """Restore the checkpoint's LRs, re-scaled to the live batch size.
+
+        ``build_optimizers`` multiplies every LR by ``sqrt(batch)`` and sets
+        Adam's ``betas``/``eps`` accordingly, so the values stored in a
+        checkpoint are only directly reusable at the batch size that wrote them.
+        Both facts matter:
+
+        * the stored LR may have decayed (``decay_means``), so falling back to
+          the freshly-seeded value silently restarts the schedule;
+        * if the batch size changed, the stored LR carries the wrong
+          ``sqrt(batch)`` factor for the rebuilt optimiser.
+
+        Called from both branches of :meth:`load` because the optimiser rebuild
+        that fires when the parameter count changed seeds LRs from
+        ``self.init.lrs``, which is the fresh-run value, not the checkpoint's.
+        """
+        lrs = payload.get("lrs")
+        if not lrs:
+            return
+        saved_batch = _saved_batch_size(payload)
+        live_batch = int(self.cfg.train.batch_size)
+        scale = 1.0
+        if saved_batch is not None and saved_batch != live_batch:
+            scale = math.sqrt(live_batch) / math.sqrt(saved_batch)
+            self._emit(
+                f"resume       : batch_size {saved_batch} -> {live_batch}; "
+                f"rescaling restored LRs by {scale:.4f} "
+                "(the checkpoint stores batch-scaled values)"
+            )
+        for name, lr in lrs.items():
+            if name in self.optimizers:
+                self.optimizers[name].param_groups[0]["lr"] = float(lr) * scale
 
     def load(self, path: str | Path) -> Dict[str, Any]:
         """Restore parameters, step counter and strategy state.
@@ -797,15 +835,19 @@ class Trainer:
                     f"{len(self.params['means'])} live); Adam momenta migrated for "
                     f"{migrated} row(s), fresh beyond that"
                 )
+            # This branch rebuilds the optimisers from ``self.init.lrs``, which
+            # are the LRs a *fresh* run of the current config would use. That is
+            # the right starting point, but it is not the checkpoint's LR: the
+            # checkpoint may have decayed (``decay_means``) or may have been
+            # written at a different batch size. Both are handled by the same
+            # restore path the unchanged-count branch uses, so run it here too
+            # rather than leaving a resumed arm on freshly-seeded LRs.
+            self._restore_lrs_for_batch(payload)
         else:
             opt_state = payload.get("optimizer_state")
             if opt_state is not None:
                 _restore_optimizer_state(self.optimizers, opt_state)
-            lrs = payload.get("lrs")
-            if lrs:
-                for name, lr in lrs.items():
-                    if name in self.optimizers:
-                        self.optimizers[name].param_groups[0]["lr"] = float(lr)
+            self._restore_lrs_for_batch(payload)
 
         self.step = int(payload.get("step", 0))
         saved_deltas = payload.get("pose_deltas")
@@ -885,6 +927,9 @@ class Trainer:
         eval_steps = set(cfg.train.eval_steps)
         save_steps = set(cfg.train.save_steps)
         last_val: Dict[str, float] = {}
+        # Which step the last periodic checkpoint was written at, so the final
+        # save below can tell whether it would be a duplicate.
+        last_saved_step: Optional[int] = None
 
         self._emit(f"training     : {cfg.train.max_steps} steps, profile {cfg.profile}")
         start = time.time()
@@ -910,9 +955,31 @@ class Trainer:
             if self.step in eval_steps:
                 last_val = self.evaluate()
             if self.step in save_steps:
+                last_saved_step = self.step
                 self.save()
 
-        self.save(self.ckpt_dir / "final.pt")
+        # ``final.pt`` exists so a caller has a stable filename. When the run
+        # already saved a checkpoint at this exact step (the usual case: every
+        # recipe in this project uses save_steps=[max_steps]), writing it again
+        # duplicates the whole payload -- measured at 15-20 GB per arm, and the
+        # two files are bit-identical in their parameters. Skip the duplicate
+        # and point at the existing file instead.
+        final_path = self.ckpt_dir / "final.pt"
+        if last_saved_step == self.step:
+            existing = self.ckpt_dir / f"step_{self.step:06d}.pt"
+            if existing.exists():
+                if final_path.is_symlink() or final_path.exists():
+                    final_path.unlink()
+                try:
+                    final_path.symlink_to(existing.name)
+                    self._emit(
+                        f"saved {final_path} -> {existing.name} (same step; not duplicated)"
+                    )
+                except OSError:  # pragma: no cover - filesystems without symlinks
+                    final_path.write_text(existing.name + "\n")
+                    self._emit(f"saved {final_path} (pointer to {existing.name})")
+        else:
+            self.save(final_path)
         elapsed = time.time() - start
         self._emit(
             f"done         : {self.step} steps in {elapsed / 60:.1f} min, "
@@ -926,6 +993,63 @@ class Trainer:
 
 
 __all__ = ["Trainer", "TrainMetrics"]
+
+
+def atomic_save(payload: Any, path: Path) -> Path:
+    """``torch.save`` that cannot leave a truncated checkpoint behind.
+
+    Writing straight at the destination is unsafe against an interrupted save,
+    and the failure is silent in the worst possible way: a truncated file still
+    exists at the right path, the log says "saved", and the run looks healthy.
+    Measured on this project: a 7000-step checkpoint landed as 8.4 GB with a
+    valid zip header and a ``ZZZZ`` tail; ``torch.load`` failed only much later
+    with "failed finding central directory". Exhausting the disk mid-save is the
+    usual trigger here, and these payloads are 15-20 GB, so the window is not
+    small.
+
+    The temp file lives beside the destination (not in ``/tmp``) so ``rename``
+    stays on one filesystem and is therefore atomic. A reader sees either the
+    previous file or the complete new one, never a partial write.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".partial")
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        # Never leave a half-written file lying around looking like a
+        # checkpoint -- the next attempt would have to guess whether it is real.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _saved_batch_size(payload: Dict[str, Any]) -> Optional[int]:
+    """The batch size whose ``sqrt(B)`` scaling is already baked into ``lrs``.
+
+    Older checkpoints predate the ``protocol.batch_size`` field. For those the
+    config stored alongside is the next best source, and it is reliable: the
+    config is what the optimisers were built from. Returns None only when
+    neither is present, in which case the caller leaves the LRs untouched.
+    """
+    protocol = payload.get("protocol") or {}
+    if "batch_size" in protocol:
+        try:
+            return int(protocol["batch_size"])
+        except (TypeError, ValueError):
+            pass
+    cfg = payload.get("config") or {}
+    train = cfg.get("train") if isinstance(cfg, dict) else None
+    if isinstance(train, dict) and "batch_size" in train:
+        try:
+            return int(train["batch_size"])
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def _seed_everything(seed: int) -> None:

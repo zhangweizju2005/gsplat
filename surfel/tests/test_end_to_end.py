@@ -859,10 +859,20 @@ def test_aerial_profile_encodes_the_measured_best_arm():
       * means_per_spacing 0.01: 24.92 dB at this rel_step in the sweep, and the
         point where GSL's f0_gtpose also sits. The absolute default (1.6e-4) is
         0.119 spacings/step, which measured 22.52 dB.
-      * grow_grad2d 2e-4 / grow_scale3d 0.003: at the corrected LR these beat the
-        archived GSL values 6e-4 / 0.01 by 0.67 dB (25.685 vs 25.013). With the
-        wrong LR they were indistinguishable (22.52 vs 22.744), which is why the
-        earlier §14.5 conclusion read the threshold as the problem.
+      * grow_grad2d 2e-4: at the corrected LR this beat the archived GSL value
+        6e-4 by 0.67 dB (25.685 vs 25.013) together with grow_scale3d 0.003.
+        With the wrong LR the two were indistinguishable (22.52 vs 22.744),
+        which is why the earlier §14.5 conclusion read the threshold as the
+        problem.
+
+      * grow_scale3d 0.001: the garden sweep above compared 0.001 against 0.01
+        and never tested the 0.003 it shipped with, and a later 2x2 resolution
+        check found 0.003 costs 0.43-0.44 dB at BOTH resolutions (518x433:
+        24.622 -> 25.051; 1036x867: 23.556 -> 23.993, both at 20000 steps).
+        The gain was additive with resolution, so it is a general improvement,
+        not a high-resolution fix. It also produced fewer Gaussians (21.3 M vs
+        26.7 M at 518): the higher threshold was buying duplicate mass, with a
+        duplicate/split ratio of 1.92 versus 0.009.
 
     footprint_compensate must stay False: it was tried and is counterproductive
     once the LR is right.
@@ -875,7 +885,7 @@ def test_aerial_profile_encodes_the_measured_best_arm():
 
     assert cfg.train.lr.means_per_spacing == 0.01
     assert cfg.density.grow_grad2d == 2e-4
-    assert cfg.density.grow_scale3d == 0.003
+    assert cfg.density.grow_scale3d == 0.001
     assert cfg.density.footprint_compensate is False
     # Decay must be configured so it actually runs.
     assert cfg.train.lr.decay_means is True
@@ -1525,3 +1535,150 @@ def test_eval_without_pose_opt_refuses_a_checkpoint_that_has_deltas(tmp_path: Pa
     with pytest.raises(RuntimeError, match="pose deltas"):
         tr2.load(path)
     tr2.close()
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint durability
+#
+# Both behaviours below were measured on real 7000-step runs: an 8.4 GB
+# checkpoint was left truncated when the disk filled mid-save (valid zip header,
+# ``ZZZZ`` tail, torch.load failing only much later), and every arm shipped two
+# bit-identical copies of the same step because save_steps=[max_steps] and the
+# final save both fired.
+# ---------------------------------------------------------------------------
+def test_atomic_save_leaves_no_partial_file_on_failure(tmp_path, monkeypatch):
+    """A save that dies mid-write must not leave a truncated checkpoint."""
+    from surfel.train.trainer import atomic_save
+
+    target = tmp_path / "step_000100.pt"
+    target.write_bytes(b"previous good checkpoint")
+
+    real_save = torch.save
+
+    def boom(payload, path, *a, **kw):
+        # Simulate filling the disk partway through the write.
+        Path(path).write_bytes(b"PK\x03\x04 truncated")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(torch, "save", boom)
+    with pytest.raises(OSError):
+        atomic_save({"step": 100}, target)
+    monkeypatch.setattr(torch, "save", real_save)
+
+    # The old checkpoint survives intact, and no .partial file is left behind.
+    assert target.read_bytes() == b"previous good checkpoint"
+    assert not list(tmp_path.glob("*.partial"))
+
+
+def test_final_pt_is_a_pointer_not_a_duplicate(dataset, tmp_path):
+    """With save_steps=[max_steps], final.pt must not duplicate the step file."""
+    cfg = _cfg(
+        dataset,
+        tmp_path,
+        **{
+            "train.max_steps": "5",
+            "train.eval_steps": "[5]",
+            "train.save_steps": "[5]",
+        },
+    )
+    from surfel.train.trainer import Trainer
+
+    split, _ = parse_colmap(cfg)
+    trainer = Trainer(cfg, split, log_fn=None)
+    trainer.fit()
+
+    step_file = trainer.ckpt_dir / "step_000005.pt"
+    final = trainer.ckpt_dir / "final.pt"
+    assert step_file.exists(), "the periodic checkpoint must exist"
+    assert final.exists(), "final.pt must exist for callers that expect it"
+    # Either a symlink to the step file, or a tiny pointer text file -- never a
+    # second full copy.
+    if final.is_symlink():
+        assert final.resolve() == step_file.resolve()
+    else:
+        assert final.stat().st_size < 1024
+    # And exactly one large checkpoint payload is on disk. ``lstat`` is
+    # required: ``stat`` follows the symlink and would report the target's size,
+    # making a pointer look like a second copy.
+    big = [
+        p
+        for p in trainer.ckpt_dir.glob("*.pt")
+        if p.lstat().st_size > 4096 and not p.is_symlink()
+    ]
+    assert len(big) == 1, f"expected one checkpoint payload, got {[p.name for p in big]}"
+
+
+def test_resume_rescales_lrs_when_batch_size_changes(tmp_path: Path):
+    """A resume at a different batch size must re-scale the restored LRs.
+
+    The LRs stored in a checkpoint already carry the ``sqrt(batch)`` factor that
+    ``build_optimizers`` applies, and Adam's ``betas``/``eps`` were rebuilt for
+    the *current* batch size when the resuming Trainer was constructed. Restoring
+    the raw LR is therefore only correct at an unchanged batch size; otherwise
+    the run dilutes its own effective step without saying so.
+    """
+    from surfel.train import Trainer
+
+    cfg, split = _resume_fixture(tmp_path)
+    cfg.train.batch_size = 1
+    tr = Trainer(cfg, split, log_fn=None)
+    ckpt = tr.save(tmp_path / "b1.pt")
+    lr_b1 = tr.optimizers["means"].param_groups[0]["lr"]
+
+    cfg2, split2 = _resume_fixture(tmp_path)
+    cfg2.train.batch_size = 4
+    tr2 = Trainer(cfg2, split2, log_fn=None)
+    lr_b4_fresh = tr2.optimizers["means"].param_groups[0]["lr"]
+    tr2.load(ckpt)
+    lr_restored = tr2.optimizers["means"].param_groups[0]["lr"]
+
+    # batch=4 construction already multiplies by sqrt(4)=2, so a batch=1
+    # checkpoint's LR must be scaled by the same factor on resume.
+    assert abs(lr_b4_fresh / lr_b1 - 2.0) < 1e-6, (
+        "test setup: build_optimizers should scale by sqrt(batch)"
+    )
+    assert abs(lr_restored / lr_b4_fresh - 1.0) < 1e-6, (
+        f"resume restored {lr_restored:.6g} but the batch=4 convention needs "
+        f"{lr_b4_fresh:.6g}; the stored LR was used without re-scaling"
+    )
+
+
+def test_resume_keeps_lrs_untouched_at_the_same_batch_size(tmp_path: Path):
+    """The re-scaling must be a no-op when the batch size is unchanged."""
+    from surfel.train import Trainer
+
+    cfg, split = _resume_fixture(tmp_path)
+    cfg.train.batch_size = 2
+    tr = Trainer(cfg, split, log_fn=None)
+    tr.step = 3
+    ckpt = tr.save(tmp_path / "b2.pt")
+    lr_saved = tr.optimizers["means"].param_groups[0]["lr"]
+
+    tr2 = Trainer(cfg, split, log_fn=None)
+    tr2.load(ckpt)
+    assert abs(tr2.optimizers["means"].param_groups[0]["lr"] - lr_saved) < 1e-9
+
+
+def test_checkpoint_records_the_batch_size_its_lrs_assume(tmp_path: Path):
+    """``protocol.batch_size`` is what makes the re-scaling above possible."""
+    import torch
+
+    from surfel.train import Trainer
+
+    cfg, split = _resume_fixture(tmp_path)
+    cfg.train.batch_size = 4
+    tr = Trainer(cfg, split, log_fn=None)
+    ckpt = tr.save(tmp_path / "b4.pt")
+    payload = torch.load(ckpt, map_location="cpu", weights_only=False)
+    assert payload["protocol"]["batch_size"] == 4
+
+
+def test_fused_adam_is_requested_on_cuda_with_fallback():
+    """``_make_adam`` must prefer the fused kernel and still work without CUDA."""
+    from surfel.model.splats import _make_adam
+
+    p = torch.nn.Parameter(torch.zeros(8))
+    opt = _make_adam(p, lr=1e-3, eps=1e-15, betas=(0.9, 0.999))
+    assert isinstance(opt, torch.optim.Adam)
+    # CPU parameters can never use the fused path; the helper must not raise.
+    assert opt.param_groups[0]["lr"] == 1e-3

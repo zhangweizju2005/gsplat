@@ -193,7 +193,7 @@ def create_splats_2dgs(
         "scales": torch.nn.Parameter(scales),
         "quats": torch.nn.Parameter(quats),
         "opacities": torch.nn.Parameter(opacities),
-        "sh0": torch.nn.Parameter(colors_sh[:, :1, :]),
+        "sh0": torch.nn.Parameter(colors_sh[:, :1, :].contiguous()),
     }
     lrs = {
         "means": lr_means * scene_scale,
@@ -203,7 +203,11 @@ def create_splats_2dgs(
         "sh0": lr_sh0,
     }
     if sh_degree > 0:
-        params["shN"] = torch.nn.Parameter(colors_sh[:, 1:, :])
+        # ``contiguous()`` matters: without it these are strided views of the
+        # shared ``colors_sh`` buffer (sh0 stride 48), and the per-step
+        # ``torch.cat`` in ``activated()`` reads them ~10% slower (12.2 vs
+        # 11.1 ms on 12 M Gaussians). Copying once here is cheap.
+        params["shN"] = torch.nn.Parameter(colors_sh[:, 1:, :].contiguous())
         lrs["shN"] = lr_shN
 
     for v in params.values():
@@ -233,6 +237,62 @@ def activated(params: Dict[str, torch.nn.Parameter] | torch.nn.ParameterDict) ->
     return out
 
 
+# The SH concat in ``activated()`` is deliberately plain ``torch.cat``.
+#
+# It looked like an obvious win to replace: on a 21 M-Gaussian model the call
+# measures ~21 ms in isolation (93% of ``activated()``), and a clone-into-a-
+# cached-buffer variant measured 13.8 ms under the same micro-benchmark, with
+# bit-identical gradients. End to end it was a LOSS:
+#
+#     fused  buf   step/s
+#       0     0     14.38     <- plain cat
+#       1     0     20.93
+#       0     1     12.09     <- buffered variant, 16% slower
+#       1     1     16.26
+#
+# The micro-benchmark was measuring the wrong thing. In a real step the
+# allocator hands back the same hot block every iteration, so ``cat`` costs
+# little more than its copy; the buffered version added a second full 2.2 GB
+# copy (clone out of a zeroed buffer, then overwrite) on top of that. This is
+# the same lesson as the project's attribution rules: a micro-benchmark that
+# does not reproduce the production access pattern is not evidence.
+
+
+#: Whether to request PyTorch's fused Adam. Measured in-situ on a 21 M-Gaussian
+#: UAVScenes model: 45.3 ms/step for the default implementation vs 21.6 ms for
+#: the fused one, i.e. 2.1x on a phase that is ~45% of a batch=1 train step.
+#:
+#: The fused kernel is chosen only when it is actually available (CUDA tensors,
+#: a CUDA build, and torch exposing the ``fused`` argument). Falling back is
+#: silent because the two implementations are numerically equivalent -- only the
+#: kernel launch strategy differs -- so a CPU or old-torch run keeps working
+#: without a flag.
+_USE_FUSED_ADAM = True
+
+
+def _make_adam(
+    param: torch.nn.Parameter,
+    *,
+    lr: float,
+    eps: float,
+    betas: tuple[float, float],
+) -> torch.optim.Optimizer:
+    """Adam with the fused kernel when it is safe, plain Adam otherwise.
+
+    ``foreach`` is deliberately left at its default: for these six large,
+    differently-shaped tensors the fused kernel is the win, and ``foreach``
+    changes numerics slightly per-tensor-order rather than per-kernel.
+    """
+    base = [{"params": param, "lr": float(lr)}]
+    if _USE_FUSED_ADAM and param.is_cuda:
+        try:
+            return torch.optim.Adam(base, eps=eps, betas=betas, fused=True)
+        except (RuntimeError, TypeError, ValueError):
+            # Older torch, a CPU-only build, or a device the fused path rejects.
+            pass
+    return torch.optim.Adam(base, eps=eps, betas=betas)
+
+
 def build_optimizers(
     init: SplatInit,
     *,
@@ -249,8 +309,9 @@ def build_optimizers(
     optimizers: Dict[str, torch.optim.Optimizer] = {}
     sqrt_b = math.sqrt(batch_size)
     for name, param in init.params.items():
-        optimizers[name] = torch.optim.Adam(
-            [{"params": param, "lr": init.lrs[name] * sqrt_b}],
+        optimizers[name] = _make_adam(
+            param,
+            lr=init.lrs[name] * sqrt_b,
             eps=eps_base / sqrt_b,
             betas=(1 - batch_size * (1 - 0.9), 1 - batch_size * (1 - 0.999)),
         )

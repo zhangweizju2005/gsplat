@@ -23,6 +23,8 @@ from typing import Any, Dict, Optional
 
 import torch
 
+from ..model.splats import _make_adam
+
 
 def serialise_strategy_state(state: Any) -> Optional[Dict[str, Any]]:
     """Convert a strategy state dict into something ``torch.save``-friendly.
@@ -88,8 +90,9 @@ def rebuild_optimizers(
     sqrt_b = math.sqrt(batch_size)
     optimizers: Dict[str, torch.optim.Optimizer] = {}
     for name, param in params.items():
-        optimizers[name] = torch.optim.Adam(
-            [{"params": param, "lr": float(lrs[name]) * sqrt_b}],
+        optimizers[name] = _make_adam(
+            param,
+            lr=float(lrs[name]) * sqrt_b,
             eps=1e-15 / sqrt_b,
             betas=(1 - batch_size * (1 - 0.9), 1 - batch_size * (1 - 0.999)),
         )
