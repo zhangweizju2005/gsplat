@@ -15,8 +15,10 @@ import pytest
 from surfel.data.feedforward import (
     FORMAT_ID,
     BundleWriter,
+    check_depth_intrinsics,
     export_scal3r,
     load_depth_any,
+    map_K_through_cover_crop,
     read_bundle,
     read_opencv_yaml,
     save_depth_npy,
@@ -854,3 +856,95 @@ def test_cover_geometry_puts_the_principal_point_back_at_centre():
     # 1.00396 and the render K must land near it, not at 0.96.
     ratio = out[0, 0] / out[1, 1]
     assert abs(ratio - 1.0055) < 2e-3, f"fx/fy = {ratio:.5f}, expected ~1.0055"
+
+
+# --------------------------------------------------------------------------
+# Intrinsic cross-check
+#
+# The decision logic, not just the residual. Each branch below is a case that
+# occurred for real, and getting them confused is what let a 13.6%-wrong focal
+# through a bundle gate: the "principal point differs by >1 px" rule alone
+# cannot tell a re-estimated camera from a mis-recorded crop geometry.
+# --------------------------------------------------------------------------
+def _gt_K(f=1469.4898681640625, cx=1174.0027077275518, cy=1049.91204868583):
+    """UAVScenes' calibrated K on the full 2448x2048 frame.
+
+    The principal point is deliberately NOT the image centre: that asymmetry is
+    what makes the "re-estimated camera" and "crop-geometry bug" branches
+    distinguishable. A fixture that centres it silently removes the case under
+    test.
+    """
+    return np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]])
+
+
+def test_map_K_through_cover_crop_uses_resized_not_depth_grid():
+    """sx/sy come from the *resized* grid, so the result stays isotropic."""
+    K = map_K_through_cover_crop(_gt_K(), (2448, 2048))
+    # 2448x2048 -> cover-resize to 518x434, no crop on x, crop 7 rows on y.
+    assert abs(K[0, 0] - 310.946) < 1e-3
+    assert abs(K[1, 1] - 311.406) < 1e-3
+    # sx != sy by the align-14 rounding (0.211601 vs 0.211914), so fx/fy dips
+    # below 1. Dividing by the depth grid instead would give 420/518 = 0.811.
+    assert abs(K[0, 0] / K[1, 1] - 0.99852) < 1e-3
+
+
+def test_intrinsic_check_agrees_when_K_matches():
+    K_ref = map_K_through_cover_crop(_gt_K(), (2448, 2048))
+    check = check_depth_intrinsics(K_ref, K_ref, (518, 420))
+    assert check.verdict == "agrees"
+    assert not check.should_override
+    assert not check.is_bundle_bug
+
+
+def test_intrinsic_check_flags_reestimated_camera_not_crop_bug():
+    """UAVScenes case: fx +13.6%, principal point +10.6/-5.5 px.
+
+    The front end put cx/cy on its grid centre and the reference does not, so
+    this is a re-estimated camera. The old rule called it a crop-geometry bug.
+    """
+    K_ref = map_K_through_cover_crop(_gt_K(), (2448, 2048))
+    K_front = np.array(
+        [[353.2604, 0.0, 259.0], [0.0, 350.4098, 210.0], [0.0, 0.0, 1.0]]
+    )
+    check = check_depth_intrinsics(K_front, K_ref, (518, 420))
+    assert check.verdict == "front_end_misfit"
+    assert check.should_override
+    assert not check.is_bundle_bug
+    assert check.d_fx_pct > 13.0
+    assert abs(check.d_cx_px - 10.58) < 0.05
+    assert check.front_end_principal_on_grid_centre
+    assert not check.reference_principal_on_grid_centre
+
+
+def test_intrinsic_check_focal_only_misfit_where_reference_is_centred():
+    """MatrixCity case: reference K lands on the grid centre, focal is +2.5%.
+
+    Because the reference *is* centred here, the principal-point comparison is
+    uninformative -- which is why cx/cy agreement was read as geometry proof.
+    The verdict must still be focal misfit, not agreement.
+    """
+    K_gt = np.array(
+        [[2317.64, 0.0, 960.0], [0.0, 2317.64, 540.0], [0.0, 0.0, 1.0]]
+    )
+    K_ref = map_K_through_cover_crop(K_gt, (1920, 1080))
+    K_front = np.array(
+        [[641.22113, 0.0, 259.0], [0.0, 641.51920, 140.0], [0.0, 0.0, 1.0]]
+    )
+    check = check_depth_intrinsics(K_front, K_ref, (518, 280))
+    assert check.verdict == "front_end_misfit"
+    assert check.should_override
+    assert abs(check.d_cx_px) < 0.01 and abs(check.d_cy_px) < 0.01
+    assert abs(check.d_fx_pct - 2.549) < 0.01
+    assert check.reference_principal_on_grid_centre
+
+
+def test_intrinsic_check_raises_on_genuine_crop_geometry_bug():
+    """Principal point off-centre, and the front end is off-centre too."""
+    K_ref = map_K_through_cover_crop(_gt_K(), (2448, 2048))
+    K_front = np.array(
+        [[305.0, 0.0, 270.0], [0.0, 305.0, 205.0], [0.0, 0.0, 1.0]]
+    )
+    check = check_depth_intrinsics(K_front, K_ref, (518, 420))
+    assert check.verdict == "crop_geometry_suspect"
+    assert check.is_bundle_bug
+    assert not check.should_override

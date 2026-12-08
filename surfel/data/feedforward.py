@@ -593,6 +593,174 @@ def scal3r_crop_geometry(
     return int(left), int(top), int(resized_w), int(resized_h)
 
 
+@dataclass(frozen=True)
+class IntrinsicCheck:
+    """Verdict from cross-checking a front end's K against a reference K.
+
+    Three outcomes are possible and they are *not* interchangeable, so they are
+    named rather than reduced to a boolean:
+
+    ``"agrees"``
+        The front end's K matches the reference mapped through the same
+        resize+crop geometry. Nothing to do.
+
+    ``"front_end_misfit"``
+        The front end kept the reference geometry but misfit the camera -- most
+        often the focal, with the principal point landing on its centred
+        default. It re-estimated the camera; there is no bundle bug. Use the
+        reference K for both unprojection and rendering.
+
+    ``"crop_geometry_suspect"``
+        The principal point disagrees *and* the front end did not fall back to a
+        centred default. That is the signature of a mis-recorded resize/crop
+        geometry, which is a bundle bug, not a front-end property.
+
+    Telling the last two apart needs the front end's default principal point.
+    Measured on two independent datasets, the front end places ``cx/cy`` exactly
+    on the centre of its output grid every time. When the reference happens to
+    map to that same centre the two hypotheses are indistinguishable, which is
+    exactly why the check must report which branch it took instead of only
+    reporting the residual.
+    """
+
+    verdict: str
+    K_ref: np.ndarray
+    K_front: np.ndarray
+    d_fx_pct: float
+    d_fy_pct: float
+    d_cx_px: float
+    d_cy_px: float
+    front_end_principal_on_grid_centre: bool
+    reference_principal_on_grid_centre: bool
+
+    #: Tolerances that separate the verdicts. Focal beyond 1% is a real
+    #: misfit; principal point beyond 1 px is beyond integer-pixel noise.
+    FOCAL_TOL: float = 0.01
+    PP_TOL: float = 1.0
+    CENTRE_TOL: float = 1.0
+
+    @property
+    def should_override(self) -> bool:
+        """Whether the reference K should replace the front end's K."""
+        return self.verdict == "front_end_misfit"
+
+    @property
+    def is_bundle_bug(self) -> bool:
+        return self.verdict == "crop_geometry_suspect"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "K_ref": self.K_ref.tolist(),
+            "K_front": self.K_front.tolist(),
+            "d_fx_pct": round(self.d_fx_pct, 3),
+            "d_fy_pct": round(self.d_fy_pct, 3),
+            "d_cx_px": round(self.d_cx_px, 3),
+            "d_cy_px": round(self.d_cy_px, 3),
+            "front_end_principal_on_grid_centre": (
+                self.front_end_principal_on_grid_centre
+            ),
+            "reference_principal_on_grid_centre": (
+                self.reference_principal_on_grid_centre
+            ),
+        }
+
+
+def map_K_through_cover_crop(
+    K_ref: np.ndarray,
+    image_grid: Tuple[int, int],
+    *,
+    proc_max_size: int = 518,
+    proc_align_size: int = 14,
+    center_crop: bool = True,
+) -> np.ndarray:
+    """Reference K on the full image, expressed on the front end's depth grid.
+
+    ``sx`` and ``sy`` come from the *resized* grid, not the depth grid: the
+    depth grid is a crop of a uniform resize, so dividing by it would fold the
+    cropped-away rows into the scale and introduce the anisotropy this exists to
+    avoid. The crop offset shifts the principal point.
+    """
+    iw, ih = int(image_grid[0]), int(image_grid[1])
+    left, top, rw, rh = scal3r_crop_geometry(
+        iw,
+        ih,
+        proc_max_size=proc_max_size,
+        proc_align_size=proc_align_size,
+        center_crop=center_crop,
+    )
+    sx, sy = rw / float(iw), rh / float(ih)
+    K_ref = np.asarray(K_ref, dtype=np.float64)
+    return np.array(
+        [
+            [K_ref[0, 0] * sx, 0.0, K_ref[0, 2] * sx - left],
+            [0.0, K_ref[1, 1] * sy, K_ref[1, 2] * sy - top],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+
+
+def check_depth_intrinsics(
+    K_front: np.ndarray,
+    K_ref: np.ndarray,
+    depth_grid: Tuple[int, int],
+) -> IntrinsicCheck:
+    """Compare a front end's depth-grid K against the reference-mapped K."""
+    K_front = np.asarray(K_front, dtype=np.float64)
+    K_ref = np.asarray(K_ref, dtype=np.float64)
+    if K_front.shape != (3, 3) or K_ref.shape != (3, 3):
+        raise ValueError(
+            f"K must be 3x3; got front {K_front.shape} and ref {K_ref.shape}"
+        )
+    d_fx = float(K_front[0, 0] / K_ref[0, 0] - 1.0)
+    d_fy = float(K_front[1, 1] / K_ref[1, 1] - 1.0)
+    d_cx = float(K_front[0, 2] - K_ref[0, 2])
+    d_cy = float(K_front[1, 2] - K_ref[1, 2])
+
+    dw, dh = int(depth_grid[0]), int(depth_grid[1])
+    cx_grid, cy_grid = dw / 2.0, dh / 2.0
+    front_centred = bool(
+        abs(K_front[0, 2] - cx_grid) < IntrinsicCheck.CENTRE_TOL
+        and abs(K_front[1, 2] - cy_grid) < IntrinsicCheck.CENTRE_TOL
+    )
+    ref_centred = bool(
+        abs(K_ref[0, 2] - cx_grid) < IntrinsicCheck.CENTRE_TOL
+        and abs(K_ref[1, 2] - cy_grid) < IntrinsicCheck.CENTRE_TOL
+    )
+
+    focal_off = (
+        abs(d_fx) > IntrinsicCheck.FOCAL_TOL
+        or abs(d_fy) > IntrinsicCheck.FOCAL_TOL
+    )
+    pp_off = (
+        abs(d_cx) > IntrinsicCheck.PP_TOL or abs(d_cy) > IntrinsicCheck.PP_TOL
+    )
+
+    # The front end's centred default only *explains* a principal-point
+    # disagreement when the reference actually disagrees with that default.
+    # Otherwise the comparison is uninformative (see the class docstring).
+    pp_reestimated = front_centred and not ref_centred
+
+    if pp_off and not pp_reestimated:
+        verdict = "crop_geometry_suspect"
+    elif focal_off or pp_reestimated:
+        verdict = "front_end_misfit"
+    else:
+        verdict = "agrees"
+
+    return IntrinsicCheck(
+        verdict=verdict,
+        K_ref=K_ref,
+        K_front=K_front,
+        d_fx_pct=100.0 * d_fx,
+        d_fy_pct=100.0 * d_fy,
+        d_cx_px=d_cx,
+        d_cy_px=d_cy,
+        front_end_principal_on_grid_centre=front_centred,
+        reference_principal_on_grid_centre=ref_centred,
+    )
+
+
 def export_scal3r(
     run_dir: str | Path,
     out_dir: str | Path,
@@ -775,7 +943,10 @@ __all__ = [
     "FORMAT_ID",
     "BundleFrame",
     "BundleWriter",
+    "IntrinsicCheck",
     "LoadedBundle",
+    "check_depth_intrinsics",
+    "map_K_through_cover_crop",
     "read_bundle",
     "read_opencv_yaml",
     "save_depth_npy",
