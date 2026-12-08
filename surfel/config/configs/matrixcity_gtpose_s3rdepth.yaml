@@ -1,0 +1,72 @@
+# MatrixCity small_city block_1：GT 位姿 + 前馈深度（混合 gauge），实测 28.062 dB
+# ---------------------------------------------------------------------------
+# 这条配方是 §2.2.1「内参必须交叉验证」的直接受益者：
+# 同样一份 Scal3R 深度，用前馈自报的 K 只有 22.8 dB，换成参考 K 后 28.06 dB。
+#
+# 构造链（git 外脚本 /home/aic/dataset_repro/build_bundle.py）：
+#   1. 位姿：transforms_origin.json 的 rot_mat
+#        R/0.01（det=1e-6 非刚性）→ OpenGL→OpenCV（右乘 diag(1,-1,-1)）→ 平移米
+#   2. 深度：Scal3R EXR × 0.01（厘米→米），× 逐帧尺度（见下）
+#   3. K：**参考 K 按 scal3r_crop_geometry 换算到 518x280 网格**，不是前馈自报值
+#        （实测前馈 fx +2.55% / fy +1.68%，cx/cy 精确 → 焦距不准而非几何错）
+#   4. DGI：stride 2，用 depth_K 反投影、GT 位姿、12M 点上限
+#   5. 训练：518 宽（≈ 深度网格），故 render 走 518x280 → 518x291 的 ray-remap
+#
+# 三个必须接受的验收值（启动日志里核对）：
+#   scene_scale      2.30651   （GT 深度臂 2.3043，差 0.1%）
+#   depth_scale      0.548002  （GT 深度臂 0.547185）
+#   median footprint 2.31 px   （诊断量，非阈值；garden 成功臂是 3.5–3.9）
+#
+# ⚠️ 逐帧尺度（仅在有参考深度时可得）：
+#   MatrixCity 的 4 段是同一航线重访，段内真实尺度还以随机游走方式漂 27–51%。
+#   只做分段常数会让点在 200 m 处错位 12–16 m。
+#   但注意：逐帧尺度对 PSNR 只值 +0.47 dB（23.297 vs 22.823）——
+#   它让几何正确 5 倍，但**不是**那 6.5 dB 的主因（主因是内参，见上）。
+#
+# 数据路径是 git 外的绝对路径；复现需先跑 build_bundle.py 生成 bundle。
+# ---------------------------------------------------------------------------
+
+profile: aerial
+
+data:
+  parser: feedforward
+  path: /home/aic/dataset_repro/bundles/matrixcity_pfsKd_gtpose
+  init_points: depth
+  # 518x280 深度 × stride 2 ≈ 36k 点/帧 × 1056 帧 = 38M，截断到 12M。
+  # 上限由内存定：build_dgi_cloud 先建全部点再截断（38M 点 ≈ 0.9 GB 中间数组）。
+  max_init_points: 12000000
+  dgi_stride: 2
+  # 训练分辨率 ≈ 深度网格宽度（518）。提到 960 会让深度欠采样 3×，
+  # 且与历史臂不可比。
+  target_long_edge: 518
+  split_mode: experiment
+  eval_ratio: 0.1
+  depth:
+    # 混合 gauge 默认关深度监督：一旦 gauge 换算错，深度项会带常数偏移
+    # （strip0 实测损失 2/3 信号）。本条路径上深度只在 DGI 用一次。
+    enabled: false
+
+gauge:
+  mode: normalize
+  # 1/d_p99：满值窗 92.7%，对比 1/extent 的 72.8%（flight0 实测）
+  scale_source: depth_p99
+
+train:
+  max_steps: 7000
+  eval_steps: [7000]
+  save_steps: [7000]
+  lr:
+    # 唯一 gauge 依赖的学习率。0.010–0.030 是 garden 扫描的峰，
+    # 与归档 MatrixCity f0_gtpose 的 0.0104 一致。
+    means_per_spacing: 0.01
+    # true 会掉 0.37 dB（garden 实测 25.272 vs 25.644）
+    decay_means: false
+  spatial_lr_scale: 1.0
+  # 位姿来自 GT，可信；混合 gauge 上 CameraOpt 三个臂全为负
+  pose_opt: false
+
+loss:
+  dist_weight: 0.1
+  dist_start_iter: 3000
+  normal_weight: 0.05
+  normal_start_iter: 2000

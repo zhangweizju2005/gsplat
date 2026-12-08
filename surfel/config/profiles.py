@@ -82,7 +82,26 @@ _PROFILES: dict[str, dict[str, object]] = {
         # learning rate right, a lower threshold densifies usefully instead of
         # suppressing the symptom of an oversized LR.
         "density.grow_grad2d": 0.0002,
-        "density.grow_scale3d": 0.003,
+        # 0.001, not the 0.003 the garden arm used.
+        #
+        # ``grow_scale3d`` had been filed as "an efficiency parameter, not a
+        # quality one" on the strength of a 0.001 vs 0.01 sweep. That sweep
+        # skipped the value actually in use, and a 2x2 resolution check found
+        # 0.003 costs a consistent 0.43-0.44 dB at both resolutions tested:
+        #
+        #   resolution    gs=0.003   gs=0.001    delta
+        #   518x433        24.622     25.051      +0.43
+        #   1036x867       23.556     23.993      +0.44
+        #
+        # The gain is additive with resolution (no interaction term), so this is
+        # a general improvement rather than a high-resolution fix. It also
+        # produced FEWER Gaussians (21.3 M vs 26.7 M at 518): the higher
+        # threshold was buying duplicate mass rather than detail, visible as a
+        # duplicate/split ratio of 1.92 at 0.003 versus 0.009 at 0.001.
+        #
+        # Measured at 20000 steps on UAVScenes; at 7000 steps the same arm was
+        # already +0.54 dB ahead, so the direction does not depend on the budget.
+        "density.grow_scale3d": 0.001,
         "density.prune_scale3d": 0.1,
         "density.refine_start_iter": 500,
         "density.refine_stop_iter": 7000,

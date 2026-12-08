@@ -23,6 +23,17 @@ python -m surfel.train.run --recipe garden_3_scal3r_dgi_camopt \
 | `garden_1_sfm_sparse` | SfM pose + sparse points | off | extent | — | 是 |
 | `garden_2_sfm_dgi_nocamopt` | SfM pose + DGI(Scal3R depth) | off | extent | **25.644** | **否**（须 harness） |
 | `garden_3_scal3r_dgi_camopt` | Scal3R pose + DGI(Scal3R depth) | on | depth_p99 | 20.444（frozen） | 是 |
+| `matrixcity_gtpose_s3rdepth` | **GT pose + DGI(Scal3R depth)** | off | depth_p99 | **28.062** | 是（需先跑 `build_bundle.py`） |
+
+### MatrixCity 配方的两条特别说明
+
+1. **它是「内参必须交叉验证」的实证**：同一份 Scal3R 深度，用前馈自报的 K
+   只有 22.823 dB，换成参考 K 后 **28.062 dB** —— 差 5.24 dB。详见
+   `docs/LARGE_SCENE_REPRO_MANUAL.zh.md` §2.2.1。
+
+2. **它不经过 `parse_feedforward` 的"原始前馈深度"陷阱**：`sim.s` 已在构建
+   bundle 时逐帧乘进深度值，所以该 parser 的"同 gauge"假设成立。这与
+   `garden_2` 必须走 harness 的情形不同（见下 §2）。
 
 ## 1. 三者是什么关系
 
