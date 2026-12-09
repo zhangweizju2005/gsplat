@@ -480,7 +480,13 @@ def run(args: argparse.Namespace) -> int:
     from .trainer import Trainer
 
     quiet = args.quiet
-    log_fn = (lambda _m: None) if quiet else print
+    # ``print`` to a redirected stdout is block-buffered, so a long run's
+    # console output arrives in 8 KB bursts. Harmless for the run itself, but
+    # it makes a slow step indistinguishable from a hung one: a 20000-step arm
+    # showed no new line for eight minutes while it was in fact progressing
+    # normally through its densification window. Flushing per line costs
+    # nothing at these rates and keeps `tail -f` honest.
+    log_fn = (lambda _m: None) if quiet else (lambda m: print(m, flush=True))
 
     if args.eval_only:
         cfg = _config_from_checkpoint(args.eval_only)
